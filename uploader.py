@@ -324,19 +324,46 @@ class Uploader:
 
     def prepare(self, title: str, files: list[Path], manual: dict | None = None, choose: int | None = None,
                 accept_duplicate: bool = False, discussion: str | None = None) -> dict:
+        review = self.review(title, files, (manual or {}).get("author") or "")
+        fields = self.compose_fields(review, manual, choose, accept_duplicate, discussion)
+        return self.create_job(review, fields, discussion)
+
+    def review(self, title: str, files: list[Path], author: str = "") -> dict:
+        """Read the files and look the book up. Nothing is saved; the Review screen shows the result."""
         info = self.preflight()
         audio = media.inspect(files, self.tool("ffprobe"))
-        tags = media.book_tags(audio)
         fields = {"title": title.strip()}
-        for key, value in tags.items():
+        for key, value in media.book_tags(audio).items():
             fields.setdefault(key, value)
-        if (manual or {}).get("author"):
-            fields["author"] = manual["author"]
-
+        if author:
+            fields["author"] = author
         lookup = self.forum().ok(self.forum().request("GET", "/metadata/search", query={"title": fields["title"], "author": fields.get("author", "")}),
                                  "Looking up the book")
-        suggestions = [s for s in lookup.get("suggestions", []) if isinstance(s, dict)]
-        duplicates = lookup.get("duplicates", [])
+        return {
+            "account": info["account"],
+            "boards": info["boards"],
+            "files": [str(t.path) for t in audio.tracks],
+            "audio": {"format": audio.format, "duration": audio.duration, "size": audio.size, "tracks": len(audio.tracks)},
+            "measured": {k: v for k, v in audio.release_fields().items() if v},
+            "fields": fields,
+            "suggestions": [s for s in lookup.get("suggestions", []) if isinstance(s, dict)],
+            "duplicates": [d for d in lookup.get("duplicates", []) if isinstance(d, dict)],
+        }
+
+    @staticmethod
+    def conflicts(fields: dict, chosen: dict) -> list[str]:
+        out = []
+        for key in ("author", "narrator"):
+            mine, theirs = fields.get(key, ""), str(chosen.get(key) or "")
+            if mine and theirs and _fold(mine) != _fold(theirs) and _fold(mine) not in _fold(theirs):
+                out.append(key)
+        return out
+
+    def compose_fields(self, review: dict, manual: dict | None = None, choose: int | None = None,
+                       accept_duplicate: bool = False, discussion: str | None = None) -> dict:
+        """Merge file tags, the chosen edition and manual values. Raises when the uploader must decide."""
+        fields = dict(review["fields"])
+        suggestions, duplicates = review["suggestions"], review["duplicates"]
         if duplicates and not accept_duplicate and not discussion:
             listing = "; ".join(f"{d.get('title')} (discussion {d.get('id')})" for d in duplicates[:6])
             raise UploaderError(f"Likely duplicates exist: {listing}. Use --discussion ID to add a reply, or --accept-duplicate.")
@@ -347,23 +374,21 @@ class Uploader:
             chosen = suggestions[choose] if 0 <= choose < len(suggestions) else {}
         else:
             chosen = suggestions[0] if suggestions else {}
-        conflicts = []
-        for key in ("author", "narrator"):
-            mine, theirs = fields.get(key, ""), str(chosen.get(key) or "")
-            if mine and theirs and _fold(mine) != _fold(theirs) and _fold(mine) not in _fold(theirs):
-                conflicts.append(key)
-        if conflicts and choose is None:
+        if choose is None and (conflicts := self.conflicts(fields, chosen)):
             raise UploaderError("File tags conflict with the lookup for: " + ", ".join(conflicts) + ". Choose an edition or enter the values.")
         for key in ("author", "narrator", "series", "seriesNumber", "year", "publisher", "description", "coverUrl"):
             if not fields.get(key) and chosen.get(key):
                 fields[key] = str(chosen[key])
         fields.update({k: v for k, v in (manual or {}).items() if v})
-        fields.update({k: v for k, v in audio.release_fields().items() if v})  # measured properties always win
+        fields.update(review["measured"])  # measured properties always win
         if not fields.get("author"):
             raise UploaderError("Enter the author with --author.")
+        return fields
 
+    def create_job(self, review: dict, fields: dict, discussion: str | None = None, board: str | None = None) -> dict:
+        """Check the exact forum post with a dry run, then save the job with fresh protected values."""
         identifier, password = media.new_identifier(), media.new_password()
-        destination = {"discussionId": discussion} if discussion else {"boardSlug": self.store.setting("board")}
+        destination = {"discussionId": discussion} if discussion else {"boardSlug": board or self.store.setting("board")}
         release = {k: v for k, v in fields.items() if isinstance(v, str) and v}
         release["compressedWith"] = "7-Zip"
         dry = self.forum().ok(self.forum().request("POST", "/releases/validate", body={
@@ -374,9 +399,9 @@ class Uploader:
         self.vault.set(f"job:{job_id}:password", password)
         job = self.store.get(job_id)
         job["data"] = {
-            "account": info["account"],
-            "files": [str(t.path) for t in audio.tracks],
-            "audio": {"format": audio.format, "duration": audio.duration, "size": audio.size, "tracks": len(audio.tracks)},
+            "account": review["account"],
+            "files": review["files"],
+            "audio": review["audio"],
             "release": release,
             "destination": destination,
             "subject": dry["subject"],
@@ -386,8 +411,7 @@ class Uploader:
             "upload": 0,
             "attempt": 0,
         }
-        self.store.save(job, "draft", "awaiting confirmation")
-        return job
+        return self.store.save(job, "draft", "awaiting confirmation")
 
     # start and resume
 
