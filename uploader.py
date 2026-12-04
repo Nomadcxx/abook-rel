@@ -76,10 +76,17 @@ class Vault:
             backend = keyring.get_keyring()
         self.backend = backend
 
+    @staticmethod
+    def secure(backend) -> bool:
+        if hasattr(backend, "backends"):  # keyring's chainer: secure when any chained store is
+            return any(Vault.secure(b) for b in backend.backends)
+        name = f"{type(backend).__module__}.{type(backend).__name__}".lower()
+        priority = getattr(backend, "priority", 1)
+        insecure = any(word in name for word in ("fail", "null", "plaintext", "keyrings.alt"))
+        return not insecure and not (isinstance(priority, (int, float)) and priority <= 0)
+
     def check(self) -> None:
-        name = f"{type(self.backend).__module__}.{type(self.backend).__name__}".lower()
-        priority = getattr(self.backend, "priority", 1)
-        if "fail" in name or "null" in name or "plaintext" in name or "keyrings.alt" in name or (isinstance(priority, (int, float)) and priority <= 0):
+        if not self.secure(self.backend):
             raise UploaderError("No secure credential store is available. Install and unlock Secret Service "
                                 "(for example GNOME Keyring or KWallet) or use Windows Credential Manager.")
 
@@ -181,6 +188,8 @@ class Store:
             root.chmod(0o700)
         # The desktop app reads jobs on the Tk thread while the worker thread writes them.
         self.db = sqlite3.connect(root / "jobs.sqlite", isolation_level=None, check_same_thread=False)
+        if os.name != "nt":
+            (root / "jobs.sqlite").chmod(0o600)
         self.db.row_factory = sqlite3.Row
         self.lock = threading.Lock()
         self.db.executescript(SCHEMA)

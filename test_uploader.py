@@ -393,6 +393,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertFalse(list((self.dir / "home").rglob("upload-*.json")), "the Nyuu config is removed")
         self.assertTrue(all(SECRET_PASS not in line and SECRET_USER not in line for line in self.store.get(job["id"])["data"]["log"]))
         self.assertEqual(oct((self.dir / "home").stat().st_mode & 0o777), "0o700")
+        self.assertEqual(oct((self.dir / "home" / "jobs.sqlite").stat().st_mode & 0o777), "0o600")
 
     def test_lost_forum_response_retries_the_same_request(self):
         job = self.app.start(self.prepared(choose=0)["id"])
@@ -565,6 +566,15 @@ class WorkflowTest(unittest.TestCase):
         failing.priority = 0
         with self.assertRaises(uploader.UploaderError):
             uploader.Vault(failing).check()
+
+        class Chainer(MemoryKeyring):
+            def __init__(self, backends):
+                super().__init__()
+                self.backends = backends
+
+        with self.assertRaises(uploader.UploaderError):
+            uploader.Vault(Chainer([failing, PlaintextKeyring()])).check()
+        uploader.Vault(Chainer([failing, MemoryKeyring()])).check()
 
 
 # Real Nyuu against a loopback NNTP server ----------------------------------
