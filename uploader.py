@@ -403,6 +403,8 @@ class Uploader:
             job = self.store.get(job_id)
             if recheck and job["state"] in ("waiting_index", "paused"):
                 job = self.store.save(job, "waiting_index", "manual recheck", now())
+            elif recheck and job["state"] == "upload_uncertain":
+                job = self._reconcile(job)
             job = self._advance(job)
             while wait and job["state"] == "waiting_index":
                 usenet.wait_until(job["next_check_at"] or now())
@@ -520,24 +522,45 @@ class Uploader:
         index = self.index()
         data = job["data"]
         if index is None:
+            data["indexStatus"] = "unavailable"
             return self.store.save(job, "waiting_index", "No NZBIndex key: search an independent index and run check-nzb", now() + 86400)
         try:
             found = index.find(self._secret(job, "search"), data["group"])
         except usenet.RateLimited as exc:
             data["attempt"] += 1
+            data["indexStatus"] = "unavailable"
             return self.store.save(job, "waiting_index", "index rate limited", now() + usenet.next_check_delay(data["attempt"], exc.retry_after))
         except usenet.UsenetError as exc:
             data["attempt"] += 1
+            data["indexStatus"] = "unavailable"
             return self.store.save(job, "waiting_index", f"index unavailable: {exc}", now() + usenet.next_check_delay(data["attempt"]))
         coverage = usenet.check_coverage(data["manifest"], found)
         if coverage.ready:
             data["index"] = "nzbindex"
+            data["indexStatus"] = "ready"
             return self.store.save(job, "ready", "found complete on NZBIndex")
         data["attempt"] += 1
+        data["indexStatus"] = "pending"
         if now() - data.get("uploadedAt", now()) > INDEX_GIVE_UP_DAYS * 86400:
             return self.store.save(job, "paused", "The index has not shown the complete release. Recheck or import an NZB")
         state = "waiting_index" if not coverage.problems else "paused"
         return self.store.save(job, state, coverage.summary(), now() + usenet.next_check_delay(data["attempt"]))
+
+    def _reconcile(self, job: dict) -> dict:
+        """Look for an uncertain upload on the index by its exact Message-IDs instead of posting again."""
+        index = self.index()
+        if index is None:
+            return self.store.save(job, "upload_uncertain", "No NZBIndex key: import an NZB from an index search with check-nzb")
+        try:
+            coverage = usenet.check_coverage(job["data"]["manifest"], index.find(self._secret(job, "search"), job["data"]["group"]))
+        except usenet.UsenetError as exc:
+            return self.store.save(job, "upload_uncertain", f"index unavailable: {exc}")
+        if not coverage.ready:
+            return self.store.save(job, "upload_uncertain", "The index does not show the whole upload: " + coverage.summary())
+        job["data"]["uploadedAt"] = now()
+        job["data"]["index"] = "nzbindex"
+        job["data"]["indexStatus"] = "ready"
+        return self.store.save(job, "ready", "the index shows the complete upload")
 
     def check_nzb(self, job_id: str, path: Path, from_index: bool) -> dict:
         """Verify an NZB from another index. Coverage is checked; the origin is the uploader's word."""
@@ -616,7 +639,7 @@ NEXT_ACTION = {
     "draft": "start JOB_ID to build and upload the release",
     "prepared": "start JOB_ID to upload",
     "uploading": "resume JOB_ID after the previous run has stopped",
-    "upload_uncertain": "check-nzb JOB_ID PATH with an NZB from an index search, or retry-upload JOB_ID to post again",
+    "upload_uncertain": "resume JOB_ID --recheck to look on the index, check-nzb JOB_ID PATH --from-index, or retry-upload JOB_ID to post again",
     "waiting_index": "resume JOB_ID --wait, resume JOB_ID --recheck, or check-nzb JOB_ID PATH --from-index",
     "paused": "resume JOB_ID --recheck or check-nzb JOB_ID PATH --from-index",
     "ready": "resume JOB_ID to publish",

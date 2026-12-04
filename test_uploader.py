@@ -452,6 +452,26 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(len(self.nyuu_runs()), 2)
         self.assertNotEqual(self.vault.get(f"job:{job['id']}:search"), first_search)
 
+    def test_uncertain_upload_is_reconciled_from_the_index(self):
+        job = self.app.start(self.prepared(choose=0)["id"])
+        original = Path(self.store.get(job["id"])["data"]["originalNzb"]).read_bytes()
+        job = self.store.save(job, "upload_uncertain", "simulated failed acknowledgement")
+        self.index.nzbs = []
+        job = self.app.resume(job["id"], recheck=True)
+        self.assertEqual(job["state"], "upload_uncertain")
+        self.index.nzbs = [original]
+        job = self.app.resume(job["id"], recheck=True)
+        self.assertEqual(job["state"], "published")
+        self.assertEqual(len(self.nyuu_runs()), 1)
+
+    def test_index_status_distinguishes_pending_unavailable_and_ready(self):
+        job = self.app.start(self.prepared(choose=0)["id"])
+        self.assertEqual(self.app.resume(job["id"], recheck=True)["data"]["indexStatus"], "pending")
+        self.index.error = usenet.RateLimited(900)
+        job = self.app.resume(job["id"], recheck=True)
+        self.assertEqual(job["data"]["indexStatus"], "unavailable")
+        self.assertGreaterEqual(job["next_check_at"], time.time() + 899)
+
     def test_crash_while_uploading_is_reconciled_from_the_nzb(self):
         job = self.app.start(self.prepared(choose=0)["id"])
         # Simulate a crash after Nyuu finished but before the phase was saved.
