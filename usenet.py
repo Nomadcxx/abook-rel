@@ -1,0 +1,370 @@
+"""Posting with Nyuu and release discovery through NZB indexes.
+
+Readiness is decided by exact coverage: every archive volume and every recovery
+volume must have all of its expected segments, in the configured group, with
+the manifest's Message-IDs when the manifest has them. The standalone PAR2
+index file may arrive later.
+"""
+
+from __future__ import annotations
+
+import collections
+import json
+import os
+import random
+import re
+import signal
+import ssl
+import socket
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from pathlib import Path
+
+MAX_NZB_BYTES = 8 * 1024 * 1024
+MAX_COLLECTIONS = 5
+MAX_SEARCH_BYTES = 2 * 1024 * 1024
+HTTP_TIMEOUT = 30
+NZB_NS = "{http://www.newzbin.com/DTD/2003/nzb}"
+NZBINDEX_API = "https://api.nzbindex.com/api"
+
+
+class UsenetError(Exception):
+    """A posting or index problem the uploader can act on."""
+
+
+class RateLimited(UsenetError):
+    def __init__(self, retry_after: int | None):
+        super().__init__("The index asked us to slow down.")
+        self.retry_after = retry_after
+
+
+# NZB parsing ---------------------------------------------------------------
+
+@dataclass
+class NzbFile:
+    subject: str
+    groups: list[str]
+    segments: dict[int, str]  # part number -> Message-ID without angle brackets
+
+    @property
+    def filename(self) -> str | None:
+        match = re.search(r'"([^"/\\]+)"', self.subject)
+        return match.group(1) if match else None
+
+
+def parse_nzb(data: bytes) -> list[NzbFile]:
+    """Parse an NZB with bounded size and no DTD or entity expansion."""
+    if len(data) > MAX_NZB_BYTES:
+        raise UsenetError("The NZB is larger than expected.")
+    # NZBs carry a public DOCTYPE. Entity declarations and internal subsets are refused.
+    lowered = data.lower()
+    if b"<!entity" in lowered or re.search(rb"<!doctype[^>\[]*\[", lowered):
+        raise UsenetError("The NZB contains entity declarations.")
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError as exc:
+        raise UsenetError("The NZB is not valid XML.") from exc
+    files = []
+    for node in root.iter():
+        if node.tag not in (f"{NZB_NS}file", "file"):
+            continue
+        groups = [g.text.strip() for g in node.iter() if g.tag in (f"{NZB_NS}group", "group") and g.text]
+        segments: dict[int, str] = {}
+        for seg in node.iter():
+            if seg.tag not in (f"{NZB_NS}segment", "segment") or not seg.text:
+                continue
+            try:
+                number = int(seg.get("number", "0"))
+            except ValueError:
+                continue
+            msgid = seg.text.strip().strip("<>")
+            if number > 0 and msgid:
+                segments[number] = msgid
+        files.append(NzbFile(subject=node.get("subject", ""), groups=groups, segments=segments))
+    return files
+
+
+# Coverage ----------------------------------------------------------------
+
+@dataclass
+class Coverage:
+    ready: bool
+    complete: list[str] = field(default_factory=list)
+    missing: dict[str, list[int]] = field(default_factory=dict)
+    problems: list[str] = field(default_factory=list)
+
+    def summary(self) -> str:
+        if self.problems:
+            return "; ".join(self.problems)
+        if self.ready:
+            return "all archive and recovery volumes are complete"
+        gaps = [f"{name} missing parts {_ranges(parts)}" for name, parts in sorted(self.missing.items())]
+        return "; ".join(gaps) or "nothing found yet"
+
+
+def _ranges(parts: list[int]) -> str:
+    out, start, prev = [], None, None
+    for p in sorted(parts):
+        if start is None:
+            start = prev = p
+        elif p == prev + 1:
+            prev = p
+        else:
+            out.append(f"{start}-{prev}" if start != prev else str(start))
+            start = prev = p
+    if start is not None:
+        out.append(f"{start}-{prev}" if start != prev else str(start))
+    return ",".join(out)
+
+
+def check_coverage(manifest: dict, nzbs: list[list[NzbFile]]) -> Coverage:
+    """Compare one or more NZBs, possibly split collections of one release, with the manifest."""
+    expected = {f["name"]: f for f in manifest["files"]}
+    group = manifest["group"]
+    msgids = manifest.get("messageIds") or {}
+    seen: dict[str, dict[int, str]] = collections.defaultdict(dict)
+    problems = []
+    for nzb in nzbs:
+        for entry in nzb:
+            name = entry.filename
+            if name not in expected:
+                problems.append("the NZB contains a file that is not part of this release")
+                continue
+            if group not in entry.groups:
+                problems.append(f"{name} was found outside {group}")
+                continue
+            parts = expected[name]["parts"]
+            for number, msgid in entry.segments.items():
+                if number > parts:
+                    problems.append(f"{name} has an unexpected segment {number}")
+                    continue
+                known = msgids.get(name, {}).get(str(number))
+                if known is not None and known != msgid:
+                    problems.append(f"{name} segment {number} has a foreign Message-ID")
+                    continue
+                if seen[name].get(number, msgid) != msgid:
+                    problems.append(f"{name} segment {number} appears with two Message-IDs")
+                    continue
+                seen[name][number] = msgid
+    if problems:
+        return Coverage(ready=False, problems=sorted(set(problems)))
+
+    coverage = Coverage(ready=False)
+    for name, info in expected.items():
+        missing = [n for n in range(1, info["parts"] + 1) if n not in seen.get(name, {})]
+        if missing:
+            coverage.missing[name] = missing
+        else:
+            coverage.complete.append(name)
+    required = [n for n, f in expected.items() if f["kind"] in ("archive", "recovery")]
+    coverage.ready = all(n not in coverage.missing for n in required)
+    return coverage
+
+
+def message_ids(nzb: list[NzbFile]) -> dict[str, dict[str, str]]:
+    return {f.filename: {str(n): m for n, m in f.segments.items()} for f in nzb if f.filename}
+
+
+# NZBIndex ----------------------------------------------------------------
+
+def _get(url: str, limit: int) -> bytes:
+    request = urllib.request.Request(url, headers={"User-Agent": "abook-release-uploader/1", "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT, context=ssl.create_default_context()) as response:
+            data = response.read(limit + 1)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 429 or exc.code == 503:
+            retry = exc.headers.get("Retry-After", "")
+            raise RateLimited(int(retry) if retry.isdigit() else None) from None
+        raise UsenetError(f"The index returned HTTP {exc.code}.") from None
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise UsenetError("The index is unreachable.") from exc
+    if len(data) > limit:
+        raise UsenetError("The index response was larger than expected.")
+    return data
+
+
+class NzbIndex:
+    """Client for the documented NZBIndex API. The key travels as the `key` query parameter."""
+
+    def __init__(self, key: str, base: str = NZBINDEX_API, fetch=_get):
+        self.key, self.base, self.fetch = key, base.rstrip("/"), fetch
+
+    def _url(self, path: str, **params) -> str:
+        query = urllib.parse.urlencode({**params, "key": self.key}, doseq=True)
+        return f"{self.base}{path}?{query}"
+
+    def search(self, identifier: str, group: str) -> list[dict]:
+        data = json.loads(self.fetch(self._url("/search", q=identifier, groups=group, max=25, sort="agedesc"), MAX_SEARCH_BYTES))
+        if data.get("error"):
+            raise UsenetError("The index reported an error.")
+        items = (data.get("data") or {}).get("content") or []
+        # Exact-token matches in the configured group only.
+        return [i for i in items if identifier in str(i.get("name", "")) and group in (i.get("groups") or [])][:MAX_COLLECTIONS]
+
+    def nzb(self, collection_id: str) -> bytes:
+        if not re.fullmatch(r"[0-9a-fA-F-]{36}", collection_id):
+            raise UsenetError("The index returned an unexpected collection ID.")
+        return self.fetch(self._url(f"/download/{collection_id}.nzb"), MAX_NZB_BYTES)
+
+    def find(self, identifier: str, group: str) -> list[list[NzbFile]]:
+        return [parse_nzb(self.nzb(item["id"])) for item in self.search(identifier, group)]
+
+
+def next_check_delay(attempt: int, retry_after: int | None = None) -> int:
+    """Back off with jitter from a few minutes to an hourly check, honoring Retry-After."""
+    base = min(3600, 180 * (2 ** min(attempt, 5)))
+    delay = int(base * random.uniform(0.8, 1.2))
+    return max(delay, retry_after or 0, 60)
+
+
+# Nyuu --------------------------------------------------------------------
+
+@dataclass
+class Server:
+    host: str
+    port: int
+    ssl: bool
+    user: str
+    password: str
+    connections: int = 3
+
+
+def nyuu_config(server: Server, *, group: str, identifier: str, msgid_prefix: str, nzb_path: Path, poster: str) -> dict:
+    """Options for Nyuu's --config file. Credentials live only in this private file."""
+    return {
+        "host": server.host,
+        "port": server.port,
+        "ssl": server.ssl,
+        "user": server.user,
+        "password": server.password,
+        "connections": server.connections,
+        "groups": group,
+        "from": poster,
+        "subject": identifier + ' [{0filenum}/{files}] - "{filename}" yEnc ({part}/{parts}) {filesize}',
+        "message-id": msgid_prefix + "-{0filenum}-{0part}@abook.invalid",
+        "keep-message-id": True,
+        "check-connections": 1,
+        "check-tries": 3,
+        "check-post-tries": 2,
+        "out": str(nzb_path),
+        "overwrite": True,
+        "progress": "stderrx",
+        "log-level": 2,
+    }
+
+
+def expected_message_ids(files: list[dict], msgid_prefix: str) -> dict[str, dict[str, str]]:
+    """The deterministic Message-IDs the config above produces, for files in posting order."""
+    width = max(1, len(str(len(files))))
+    out = {}
+    for index, info in enumerate(files, 1):
+        part_width = max(1, len(str(info["parts"])))
+        out[info["name"]] = {str(p): f"{msgid_prefix}-{index:0{width}d}-{p:0{part_width}d}@abook.invalid" for p in range(1, info["parts"] + 1)}
+    return out
+
+
+def write_private(path: Path, data: str) -> None:
+    """Write a file readable only by the current user."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(data)
+    if os.name != "nt" and (path.stat().st_mode & 0o077):
+        raise UsenetError("Could not restrict permissions on the upload settings file.")
+
+
+class NyuuProcess:
+    """One Nyuu run with a bounded, redacted progress buffer."""
+
+    def __init__(self, nyuu: str, config_path: Path, files: list[Path], secrets: list[str], cwd: Path):
+        self.secrets = [s for s in secrets if s]
+        self.lines: collections.deque[str] = collections.deque(maxlen=200)
+        creation = {"start_new_session": True} if os.name != "nt" else {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+        self.process = subprocess.Popen(
+            [nyuu, "--config", str(config_path), "--", *[str(f) for f in files]],
+            cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **creation,
+        )
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+
+    def redact(self, text: str) -> str:
+        for secret in self.secrets:
+            text = text.replace(secret, "***")
+        return text
+
+    def _read(self) -> None:
+        assert self.process.stdout is not None
+        buffer = b""
+        while chunk := self.process.stdout.read(512):
+            buffer += chunk
+            *lines, buffer = re.split(rb"[\r\n]", buffer)
+            for line in lines:
+                if line.strip():
+                    self.lines.append(self.redact(line.decode("utf-8", "replace"))[:300])
+
+    @property
+    def pid(self) -> int:
+        return self.process.pid
+
+    def wait(self, timeout: float | None = None) -> int:
+        code = self.process.wait(timeout)
+        self.reader.join(5)
+        return code
+
+    def stop(self) -> None:
+        """Stop the local process. Articles the server already accepted stay posted."""
+        if self.process.poll() is not None:
+            return
+        try:
+            if os.name != "nt":
+                os.killpg(self.process.pid, signal.SIGTERM)
+            else:
+                self.process.send_signal(signal.CTRL_BREAK_EVENT)
+            self.process.wait(10)
+        except (subprocess.TimeoutExpired, ProcessLookupError, OSError):
+            self.process.kill()
+
+
+def process_alive(pid: int | None) -> bool:
+    if not pid:
+        return False
+    if os.name == "nt":
+        result = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True, check=False)
+        return str(pid) in result.stdout
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def check_nntp(server: Server, timeout: int = 15) -> str:
+    """Open a connection and read the server greeting, with normal certificate validation."""
+    try:
+        sock = socket.create_connection((server.host, server.port), timeout=timeout)
+        if server.ssl:
+            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=server.host)
+        with sock:
+            greeting = sock.recv(512).decode("latin1", "replace").strip()
+    except ssl.SSLCertVerificationError as exc:
+        raise UsenetError("The Usenet server's TLS certificate could not be verified.") from exc
+    except OSError as exc:
+        raise UsenetError("Could not connect to the Usenet server.") from exc
+    if not greeting.startswith(("200", "201")):
+        raise UsenetError("The Usenet server did not accept the connection.")
+    return greeting.split("\n", 1)[0][:120]
+
+
+def wait_until(deadline: float) -> None:
+    while (left := deadline - time.time()) > 0:
+        time.sleep(min(left, 30))
