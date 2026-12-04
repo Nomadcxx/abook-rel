@@ -320,6 +320,33 @@ class Uploader:
             raise UploaderError("Choose a newsgroup in setup.")
         return {"tools": tools, "account": caps["accountId"], "boards": caps["boards"]}
 
+    def configure(self, values: dict[str, str], secrets: dict[str, str]) -> None:
+        """Save settings and, when given, secrets. Blank secrets keep the stored value."""
+        self.vault.check()
+        for key, value in values.items():
+            self.store.set_setting(key, value)
+        for key, value in secrets.items():
+            if key in SECRET_SETTINGS and value:
+                self.vault.set(key, value)
+        self._forum = self._index = None
+
+    def test_setup(self) -> dict:
+        """Check the Usenet server greeting, then the forum account and tools."""
+        greeting = usenet.check_nntp(self.server())
+        caps = self.forum().ok(self.forum().request("GET", "/capabilities"), "Checking the forum account")
+        result = {"greeting": greeting, "boards": caps.get("boards", []), "account": caps.get("accountId"), "tools": self.check_tools()}
+        if self.store.setting("board") in [b["slug"] for b in result["boards"]]:
+            result.update(self.preflight())
+        return result
+
+    def preview(self, review: dict, fields: dict, discussion: str | None = None, board: str | None = None) -> dict:
+        """Dry-run the forum post with placeholder protected values. Nothing is saved."""
+        destination = {"discussionId": discussion} if discussion else {"boardSlug": board or self.store.setting("board")}
+        release = {k: v for k, v in fields.items() if isinstance(v, str) and v}
+        return self.forum().ok(self.forum().request("POST", "/releases/validate", body={
+            "destination": destination, "release": {**release, "compressedWith": "7-Zip", "searchString": media.new_identifier(),
+                                                    "password": media.new_password()}}), "Checking the forum post")
+
     # prepare
 
     def prepare(self, title: str, files: list[Path], manual: dict | None = None, choose: int | None = None,
@@ -702,16 +729,14 @@ def setup(store: Store, vault: Vault) -> None:
     }
     for name in ("ffprobe", "7z", "par2", "nyuu"):
         values[f"tool_{name}"] = ask(f"{name} executable", f"tool_{name}", shutil.which(name) or name)
-    for key, value in values.items():
-        store.set_setting(key, value)
-    store.set_setting("usenet_ssl", "1")
-    for key, label in (("forum_key", "Forum API key"), ("usenet_password", "Usenet password"), ("nzbindex_key", "NZBIndex API key (optional)")):
-        if value := getpass.getpass(f"{label} (leave blank to keep): ").strip():
-            vault.set(key, value)
+    values["usenet_ssl"] = "1"
+    secrets = {key: getpass.getpass(f"{label} (leave blank to keep): ").strip()
+               for key, label in (("forum_key", "Forum API key"), ("usenet_password", "Usenet password"), ("nzbindex_key", "NZBIndex API key (optional)"))}
     app = Uploader(store, vault)
-    print(f"Usenet server: {usenet.check_nntp(app.server())}")
-    caps = app.forum().ok(app.forum().request("GET", "/capabilities"), "Checking the forum account")
-    boards = caps.get("boards", [])
+    app.configure(values, secrets)
+    result = app.test_setup()
+    print(f"Usenet server: {result['greeting']}")
+    boards = result["boards"]
     if not boards:
         raise UploaderError("This account has no forum boards open to API publishing.")
     for i, board in enumerate(boards):
