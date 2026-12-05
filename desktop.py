@@ -49,6 +49,16 @@ STATE_TEXT = {
     "pending_approval": "Published, waiting for moderator approval",
     "error": "Stopped with an error",
 }
+BUSY_TEXT = {
+    "draft": "Building and verifying the release files",
+    "upload_uncertain": "Checking the upload",
+    "waiting_index": "Checking the index",
+    "paused": "Checking the index",
+    "error": "Checking the new destination",
+}
+# Job reasons the uploader records for its log that only restate STATE_TEXT.
+ROUTINE_REASONS = {"awaiting confirmation", "release files built and verified", "posting to Usenet", "sending the forum post",
+                   "uploaded; waiting for the index", "manual recheck", "retrying with a new destination"}
 SETUP_FIELDS = [
     ("forum_url", "Forum address", False), ("forum_key", "Forum API key", True),
     ("usenet_host", "Usenet server", False), ("usenet_port", "TLS port", False), ("usenet_user", "Usenet username", False),
@@ -61,6 +71,10 @@ SETUP_FIELDS = [
 def duration_text(seconds: float) -> str:
     hours, rest = divmod(int(seconds), 3600)
     return f"{hours} h {rest // 60:02d} min"
+
+
+def board_choices(boards: list[dict]) -> dict[str, str]:
+    return {f"{b['name']} ({b['slug']})": b["slug"] for b in boards}
 
 
 class Worker:
@@ -103,6 +117,7 @@ class App(ttk.Frame):
         self.worker = Worker(root)
         self.review_data: dict | None = None
         self.job_id: str | None = None
+        self.status_key: tuple | None = None
         root.title("abook release uploader")
         root.minsize(720, 520)
         root.columnconfigure(0, weight=1)
@@ -158,6 +173,7 @@ class App(ttk.Frame):
             button.state(["pressed"] if key == name else ["!pressed"])
         self.current = name
         if name == "Job":
+            self.status_key = None
             self.refresh_job()
 
     def on_return(self, _event):
@@ -229,7 +245,7 @@ class App(ttk.Frame):
     def setup_done(self, result):
         for var, key in ((self.setup_vars[k], k) for k in uploader.SECRET_SETTINGS):
             var.set("")
-        self.boards = {f"{b['name']} ({b['slug']})": b["slug"] for b in result["boards"]}
+        self.boards = board_choices(result["boards"])
         self.board_box.configure(values=list(self.boards))
         tools = ", ".join(f"{k} {v or 'missing'}" for k, v in result["tools"].items())
         self.setup_result.configure(text=f"Usenet: {result['greeting']}\nTools: {tools}")
@@ -439,8 +455,8 @@ class App(ttk.Frame):
         self.refresh_job()
 
     def job_failed(self, error):
-        self.fail(error)
         self.refresh_job()
+        self.fail(error)
 
     def refresh_job(self):
         if not self.job_id:
@@ -458,18 +474,29 @@ class App(ttk.Frame):
             else:
                 mark = "·"
             label.configure(text=f"{mark}  {name}")
-        reason = STATE_TEXT.get(state, state) + (f". {job['reason']}" if job.get("reason") and state not in DONE_STATES else "")
+        busy = self.worker.busy
+        working = busy and BUSY_TEXT.get(state)
+        headline = working or STATE_TEXT.get(state, state)
+        detail = job.get("reason")
+        if detail and not working and detail not in ROUTINE_REASONS and state not in DONE_STATES:
+            # Kept verbatim: it can quote the search identifier, whose case matters.
+            text = f"{headline} — {detail}" + ("" if detail.endswith((".", "!", "?")) else ".")
+        else:
+            text = headline + "."
         if state == "waiting_index" and job.get("next_check_at"):
-            reason += f" Next check {time.strftime('%H:%M', time.localtime(job['next_check_at']))}."
-        self.job_reason.configure(text=reason)
+            text += f" Next check {time.strftime('%H:%M', time.localtime(job['next_check_at']))}."
+        self.job_reason.configure(text=text)
         lines = list(self.app.current.lines) if self.app.current else job["data"].get("log", [])
         self.log.configure(state="normal")
         self.log.delete("1.0", "end")
         self.log.insert("end", "\n".join(lines[-40:]))
         self.log.configure(state="disabled")
         self.render_actions(job)
-        if not self.worker.busy:
-            self.say(STATE_TEXT.get(state, state), "ok" if state in DONE_STATES else ("error" if state in ATTENTION else "info"))
+        # Rewrite the status line only when the job moves on, so a reported error stays readable.
+        if (state, busy) != self.status_key:
+            self.status_key = (state, busy)
+            kind = "busy" if busy else "ok" if state in DONE_STATES else "error" if state in ATTENTION else "info"
+            self.say(headline + ("…" if busy else ""), kind)
 
     def render_actions(self, job):
         for child in self.actions.winfo_children():
@@ -523,16 +550,36 @@ class App(ttk.Frame):
             self.run_job(self.app.retry_upload)
 
     def change_board(self):
-        boards = self.app.forum().ok(self.app.forum().request("GET", "/capabilities"), "Loading boards").get("boards", [])
-        names = ", ".join(b["slug"] for b in boards)
-        top = tk.Toplevel(self.root)
+        def load():
+            forum = self.app.forum()
+            return forum.ok(forum.request("GET", "/capabilities"), "Loading boards").get("boards", [])
+
+        self.say("Loading boards…", "busy")
+        self.worker.run(load, done=self.choose_board, failed=self.fail)
+
+    def choose_board(self, boards):
+        if not boards:
+            self.say("This forum account has no boards open to publishing. Ask staff to grant access.", "error")
+            return
+        self.say("Choose a board for this release.")
+        choices = board_choices(boards)
+        top = tk.Toplevel(self.root, padx=12, pady=8)
         top.title("Change board")
+        top.transient(self.root)
         var = tk.StringVar()
-        ttk.Label(top, text=f"Board slug ({names})").pack(padx=12, pady=6)
-        entry = ttk.Entry(top, textvariable=var)
-        entry.pack(padx=12, fill="x")
-        entry.focus_set()
-        ttk.Button(top, text="Publish there", command=lambda: (top.destroy(), self.run_job(lambda j: self.app.retarget(j, var.get().strip(), None)))).pack(pady=8)
+        ttk.Label(top, text="Publish this release on:").pack(anchor="w")
+        box = ttk.Combobox(top, textvariable=var, values=list(choices), state="readonly", width=40)
+        box.pack(fill="x", pady=6)
+        box.focus_set()
+
+        def publish():
+            slug = choices[var.get()]  # read on the Tk thread; the worker must not touch Tk variables
+            top.destroy()
+            self.run_job(lambda j: self.app.retarget(j, slug, None))
+
+        button = ttk.Button(top, text="Publish there", command=publish, state="disabled")
+        button.pack(anchor="e")
+        box.bind("<<ComboboxSelected>>", lambda _e: button.state(["!disabled"]))
 
     def tick(self):
         """Refresh the job view and run index checks that have come due while the app is open."""
