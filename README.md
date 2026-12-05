@@ -1,70 +1,151 @@
 # abook release uploader
 
-Turns a book title and local audiobook files into a Usenet release and an abook forum post under your own account. The headless `uploader.py` runs the whole job. The desktop app uses the same code.
+I wrote this app to take the fiddly parts out of posting a release on [abook.link](https://abook.link). You give it a book's audio files. It packs them into encrypted 7-Zip volumes with par2 recovery files, uploads them to Usenet with Nyuu, and posts the release thread on the forum under your account, with the search string and password filled in. You can queue a whole series and leave it running.
 
-## Requirements
+The code lives at https://github.com/Nomadcxx/abook-rel. So far I've run it on Linux. Windows should work too; if it doesn't, tell me on IRC in #abook.link.
 
-- Python 3.12 or newer and the one runtime dependency pinned in `requirements.txt` (`python3 -m pip install -r requirements.txt`).
-- A secure credential store: Windows Credential Manager, or Secret Service on Linux (GNOME Keyring or KWallet, unlocked). The uploader refuses plaintext or missing stores.
-- FFprobe, 7-Zip, par2 and [Nyuu 0.4.2](https://github.com/animetosho/Nyuu/releases/tag/v0.4.2).
-- A forum developer key with `catalogue:read` and `releases:publish`, created on your forum Security page after staff grant publishing. Staff must also open at least one board to API publishing.
-- A Usenet provider account with TLS posting. An NZBIndex API key enables automatic index checks; without one, confirm releases with an NZB from an index search such as Binsearch.
+![The Jobs screen during an upload](docs/img/jobs-uploading.png)
 
-## Use
+## What you need
+
+- **A forum account that can publish.** That means the Uploader rank (15 approved release threads, or awarded by a moderator or admin) and a publishing grant from a moderator or admin. Then make an API key: the "Making an API key" guide in Help and Information on the forum walks you through it.
+- **A Usenet provider** that lets you post over TLS.
+- **Python 3.12 or newer.**
+- **Four free tools:** FFprobe (part of FFmpeg), 7-Zip, par2 and [Nyuu 0.4.2](https://github.com/animetosho/Nyuu/releases/tag/v0.4.2).
+- **A keyring** for your keys and passwords. Windows has Credential Manager built in. On Linux you need GNOME Keyring or KWallet running, which most desktops have. The app refuses to store secrets in a plain file.
+
+## Install
+
+### Windows
+
+1. Install Python from [python.org](https://www.python.org/downloads/) and tick **Add python.exe to PATH** in the installer.
+2. On the [GitHub page](https://github.com/Nomadcxx/abook-rel), press **Code → Download ZIP** and unzip it somewhere. If you use git: `git clone https://github.com/Nomadcxx/abook-rel.git`.
+3. Open a terminal in that folder and run:
+   ```
+   py -m pip install -r requirements.txt
+   ```
+4. Install the tools:
+   - FFmpeg: `winget install Gyan.FFmpeg`
+   - 7-Zip: `winget install 7zip.7zip`
+   - par2: download the Windows zip from [par2cmdline's releases](https://github.com/Parchive/par2cmdline/releases) and unzip `par2.exe`.
+   - Nyuu: download `nyuu-v0.4.2-win32.7z` from [Nyuu 0.4.2](https://github.com/animetosho/Nyuu/releases/tag/v0.4.2) and unpack it with 7-Zip.
+5. Start the app with `py desktop.py`.
+
+If the app can't find a tool, put its full path in Setup under **Tools**. 7-Zip installs to `C:\Program Files\7-Zip\7z.exe`.
+
+### Linux
+
+Install Python and the tools from your package manager.
+
+- Ubuntu 24.04 or Debian 13: `sudo apt install python3-venv python3-tk ffmpeg 7zip par2`
+- Arch: `sudo pacman -S python tk ffmpeg 7zip par2cmdline`
+
+Nyuu isn't packaged. Download `nyuu-v0.4.2-linux-amd64.tar.xz` from [Nyuu 0.4.2](https://github.com/animetosho/Nyuu/releases/tag/v0.4.2), unpack it with `tar -xf`, and put `nyuu` somewhere on your PATH, such as `~/.local/bin`.
+
+Then fetch the app and give it its own Python environment:
 
 ```sh
-python3 uploader.py setup
-python3 uploader.py prepare --title "Synthetic Book" --file book.m4b
-python3 uploader.py start JOB_ID
-python3 uploader.py resume JOB_ID --wait
-python3 uploader.py status JOB_ID
-python3 uploader.py list
+git clone https://github.com/Nomadcxx/abook-rel.git
+cd abook-rel
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/python desktop.py
 ```
 
-Pass `--file` once per track for an MP3 book. `prepare` reads the audio and its tags, looks the book up through the forum, and checks the exact forum post with a dry run. It stops when an edition is ambiguous, file tags conflict with the lookup, or a likely duplicate exists. Choose with `--choose N` (or `--choose -1` for none), enter fields such as `--author`, add a reply to an existing release with `--discussion ID`, or confirm with `--accept-duplicate`.
+After that, start it with `.venv/bin/python desktop.py` from that folder. To update later, run `git pull`.
 
-`start` builds encrypted 7z volumes (32 MiB, encrypted headers) with 10 percent PAR2 recovery, posts them with Nyuu, and publishes. `resume` continues from the last saved step. `resume --wait` keeps checking the index, backing off from minutes to hourly. `resume --recheck` checks now.
+## Using it
 
-### When to publish
+### Setup
 
-Setup's `publish_after` decides when the forum post goes up:
+The app opens on Setup the first time.
 
-- `upload` (the default) publishes as soon as the upload is confirmed: Nyuu exited cleanly and its own NZB covers every article. The post carries the line "Freshly uploaded: indexers can take up to 2 hours to list new posts." The index check carries on after publishing, in the background, until an index lists the release or 14 days pass. If no index lists it within 6 hours, the job asks for attention: search Binsearch and import its NZB with `check-nzb JOB_ID file.nzb --from-index`, or upload the book again as a reply to the thread. The app can't edit a post.
-- `index` waits until an independent index lists the complete release, then publishes, so a post never points at nothing. It is slower: indexing can take hours.
+![Setup](docs/img/setup.png)
 
-Publishing on upload trusts your own provider's acceptance, which can't catch a provider that accepted the articles and never propagated them. The background check and its alert cover that. Each job keeps the mode it was created with.
+- **Forum.** The address is filled in. Paste your API key and press **Test and save**. Pick the board you post to, then press **Test and save** again.
+- **Usenet server.** Your provider's server, TLS port (563 for most providers), username, password and connections (3 is plenty). Leave the newsgroup as `alt.binaries.audiobooks`.
+- **Tools.** Leave these blank if the tools are on your PATH. Otherwise give the full path to each one.
+- **Index.** An NZBIndex API key is optional. With one, the app checks for you that the release shows up on an index.
+- **Publish.** "As soon as the upload is confirmed" posts the thread once the upload is done. "After an index lists the release" waits until an index shows it, which can take hours.
 
-Once a job is published and an index has confirmed it, its release volumes are deleted. The manifest and the NZBs stay. A job whose index checks ran out keeps its volumes.
+Your keys and passwords go into the keyring. The app never writes them to a file or shows them again.
 
-### Several books
+### Posting a book
 
-```sh
-python3 uploader.py prepare-folder ~/Uploads/series
-python3 uploader.py run-queue --wait
-```
+1. On **New release**, type the book's title and press **Add files…**. Pick one M4B, or every MP3 of the book. Then press **Continue**.
 
-`prepare-folder` prepares one job per subfolder, each holding one book's audio, titled by the folder name. A book that needs a decision (an ambiguous edition, conflicting tags or a likely duplicate) is skipped with the reason; prepare it on its own with `prepare`. `run-queue` builds, uploads and publishes every queued job in turn, then runs index checks that have come due; `--wait` keeps running them until none is left. A job that fails keeps its state with the problem as its status and the queue moves on. `discard JOB_ID` removes a queued job that has not started uploading.
+   ![New release](docs/img/new-release.png)
 
-The desktop app does the same: "Add a folder of books…" reviews each book in turn, "Add to queue" keeps it for later, and "Upload and publish" starts everything queued. The Jobs screen lists every job with its own actions.
+2. **Review** reads the file tags and looks the book up. Pick the edition that matches (or "None of these"), fix anything wrong under **Book details**, and add a description. Under **Where to post**, start a new thread, or reply to the existing thread if the book is already on the forum. **Check post** shows the subject the forum will use.
 
-## When a job needs you
+   ![Review](docs/img/review.png)
 
-| State | What to do |
+3. Press **Upload and publish**. The **Jobs** screen follows each step: preparing the files, the upload, the forum post and the index check.
+
+### Posting several books
+
+Give each book its own folder, and put those folders inside one folder. On **New release**, press **Add a folder of books…** and pick the outer folder. The app shows each book's review in turn, titled by its folder name, so check the title. Press **Add to queue** for each book, or **Skip book**. On the last one, **Upload and publish all** starts the queue, and the app uploads and posts the books one after another.
+
+![Reviewing a folder of books](docs/img/folder-review.png)
+
+### After it's posted
+
+The post tells readers "Freshly uploaded: indexers can take up to 2 hours to list new posts." With an NZBIndex key, the app checks the index for up to 14 days. Once an index lists the release, the app deletes its packed copy. Your own audio files stay where they are.
+
+![Published, waiting for an index](docs/img/jobs-published.png)
+
+Without an NZBIndex key, the app can't check for you. Once the release shows up on Binsearch, search for the search string from your post with the group set to `alt.binaries.audiobooks`:
+`https://www.binsearch.info/search?q=SEARCHSTRING&gr=alt.binaries.audiobooks`. Tick the release, create the NZB, then press **Verify NZB…** in the app and answer **Yes**.
+
+If no index lists the release within 6 hours, the job turns red. Check Binsearch as above. If it isn't there, upload the book again as a reply to your thread. The app can't edit a post once it's up.
+
+![A job that needs you](docs/img/jobs-attention.png)
+
+### When a job needs you
+
+| Status | What to do |
 | --- | --- |
-| `waiting_index` | Wait, or search the group on an independent index such as Binsearch for the release identifier, download its NZB and run `check-nzb JOB_ID file.nzb --from-index`. |
-| `published`, flagged `!` in `list` | Published on upload, and no index has listed it in 6 hours. Search an index and run `check-nzb … --from-index`, or upload the book again as a reply to the thread. |
-| `upload_uncertain` | Nyuu stopped before confirming every article. Check an index first with `check-nzb`. `retry-upload JOB_ID` posts again under a new identifier. |
-| `publishing` | The forum did not answer. `resume` sends the same request with the same idempotency key, so it can never post twice. After replacing an expired key in `setup`, keep using the same forum account. |
-| `error` after a rejected post | `retarget JOB_ID --board SLUG` or `--discussion ID` reuses the Usenet release with a new forum request. |
-| `pending_approval` | The post exists and waits for a moderator. |
+| Upload not confirmed | Nyuu stopped before the server confirmed every article. Press **Check again**, or **Verify NZB…** if you find it on an index. **Upload again…** posts a fresh copy under a new search string, so check first. |
+| Waiting needs your attention | The index shows part of the release, or something odd. **Check again**, or **Verify NZB…**. |
+| Published · not on an index yet | See "After it's posted" above. |
+| Stopped with an error | The forum refused the board. **Change board…** posts the same upload somewhere else. |
+| Publishing on the forum, key rejected | Your key expired or you revoked it. Make a new key on the same account, paste it into Setup and press **Publish now**. The app resends the same post and never posts twice. |
+| Published, waiting for moderator approval | Nothing to do. A moderator approves it. |
 
-An NZB produced by your own upload proves the files were accepted. It does not show readers can find them: with `publish_after=index` it never publishes a job on its own, and it never ends the index check after publishing.
+**Stop upload** ends the upload on your computer. Articles the server already took stay posted.
 
-## Storage and privacy
+## Command line
 
-Jobs live in `~/.local/share/abook-uploader` on Linux and `%LOCALAPPDATA%\abook-uploader` on Windows (`ABOOK_UPLOADER_HOME` overrides). The directory is private to your account. Keys, passwords, the archive password and the search identifier stay in the credential store. The job database refers to protected values by vault reference. Nyuu reads Usenet credentials from a private settings file that is removed when the upload ends. Never share the job directory, NZBs or logs.
+`uploader.py` does everything the app does, for scripts or a headless box. Both share the same jobs.
 
-Stopping an upload ends the local Nyuu process. Articles the server already accepted stay posted.
+```sh
+python3 uploader.py setup                                  # same settings as the app's Setup
+python3 uploader.py prepare --title "Book" --file book.m4b # --file once per MP3 track
+python3 uploader.py start JOB_ID
+python3 uploader.py resume JOB_ID [--wait] [--recheck]
+python3 uploader.py status JOB_ID
+python3 uploader.py list                                   # ! marks a job that needs you
+python3 uploader.py prepare-folder ~/Uploads/series        # one job per subfolder
+python3 uploader.py run-queue [--wait]                     # upload and post every queued job in turn
+python3 uploader.py discard JOB_ID                         # drop a queued job before it uploads
+python3 uploader.py check-nzb JOB_ID file.nzb --from-index # same as Verify NZB
+python3 uploader.py retry-upload JOB_ID                    # same as Upload again
+python3 uploader.py retarget JOB_ID --board SLUG           # same as Change board
+```
+
+`prepare` stops and tells you when it needs a decision: pick an edition with `--choose N` (`-1` for none), fill in fields such as `--author`, reply to an existing thread with `--discussion ID`, or post anyway with `--accept-duplicate`. `prepare-folder` skips any book that needs a decision and tells you why, so you can prepare that one on its own. `resume --wait` and `run-queue --wait` keep running the index checks until none is left.
+
+## Your files and privacy
+
+Jobs live in `~/.local/share/abook-uploader` on Linux and `%LOCALAPPDATA%\abook-uploader` on Windows. Set `ABOOK_UPLOADER_HOME` to use another folder. Only your account can read it. The keyring holds your keys, passwords, and each release's archive password and search string. Nyuu reads your Usenet login from a private file that the app deletes when the upload ends.
+
+Don't share the job folder, NZBs or logs. The file names in them contain the search string.
+
+## How it works
+
+Each job saves its progress before every step that touches Usenet or the forum. A crash, a closed window or a lost connection never leads to a second upload or a second post: the app picks up where it stopped and resends the same forum request under the same key.
+
+Publishing as soon as the upload is done trusts your provider's word that it took every article. That can't catch a provider that accepted the articles and never passed them on, which is what the index check and its 6-hour warning are for. "After an index lists the release" avoids that gap, at the cost of a slower post.
 
 ## Tests
 
@@ -75,4 +156,4 @@ python3 -m unittest discover -p 'test_*.py'
 ABOOK_NYUU=/path/to/nyuu python3 -m unittest discover -p 'test_*.py'
 ```
 
-The second form also posts generated files with the real Nyuu binary to a loopback NNTP server and checks the deterministic Message-ID mapping.
+The second form also posts generated files with the real Nyuu binary to a test server on your own machine and checks the Message-IDs it produces. `python3 desktop.py --prototype` opens the app against simulated uploads and a simulated forum, so you can click through every screen without posting anything.

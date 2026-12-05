@@ -73,10 +73,9 @@ ROUTINE_REASONS = {"awaiting confirmation", "release files built and verified", 
                    "retrying with a new destination"}
 # Two columns of (section, note, fields); a field is (setting, label, secret). "board" is the board picker.
 SETUP_COLUMNS = [
-    [("Forum", "Get a key on the forum: your avatar → Settings → Security → API keys. Create a full key, not a read-only "
-               "one; it starts with abook_. Publishing also needs the Uploader rank, earned with approved releases or awarded by "
-               "staff, plus a publishing grant, and that page says which your account still lacks. Moderators and admins give "
-               "both under “Staff: members’ API access”; only an admin can change a staff account.",
+    [("Forum", "Get a key on the forum: your name → Settings → Security → API keys. Create a full key, not a read-only "
+               "one; it starts with abook_. Publishing also needs the Uploader rank, which comes with 15 approved release threads "
+               "or from a moderator, plus a publishing grant from a moderator or admin. That page says which your account still lacks.",
       [("forum_url", "Forum address", False), ("forum_key", "API key", True), ("board", "Board", False)]),
      ("Tools", "Leave blank to use the program on your PATH.",
       [("tool_ffprobe", "FFprobe", False), ("tool_7z", "7-Zip", False), ("tool_par2", "par2", False), ("tool_nyuu", "Nyuu", False)])],
@@ -89,7 +88,7 @@ SETUP_COLUMNS = [
 ]
 PUBLISH_CHOICES = (("upload", "As soon as the upload is confirmed"), ("index", "After an index lists the release"))
 # Three label and field pairs per row.
-SETUP_DEFAULTS = {"forum_url": uploader.FORUM_URL, "usenet_port": "563"}
+SETUP_DEFAULTS = {"forum_url": uploader.FORUM_URL, "usenet_port": "563", "usenet_connections": "3", "group": "alt.binaries.audiobooks"}
 REVIEW_FIELDS = (("title", "Title"), ("author", "Author"), ("narrator", "Narrator"), ("year", "Year"), ("series", "Series"),
                  ("seriesNumber", "Number in series"))
 
@@ -397,7 +396,7 @@ class App(ttk.Frame):
         tools = ", ".join(f"{k} {v or 'missing'}" for k, v in result["tools"].items())
         self.setup_result.configure(text=f"Usenet: {result['greeting']}\nTools: {tools}")
         if not result["boards"]:
-            self.say("This forum account has no boards open to publishing. Ask staff to grant access.", "error")
+            self.say("This forum account has no boards open to publishing. Ask a moderator or admin for publishing access.", "error")
         elif self.app.store.setting("board") not in self.boards.values():
             self.board_box.focus_set()
             self.say("Choose a forum board, then press Test and save again.")
@@ -941,7 +940,7 @@ class App(ttk.Frame):
 
     def choose_board(self, boards):
         if not boards:
-            self.say("This forum account has no boards open to publishing. Ask staff to grant access.", "error")
+            self.say("This forum account has no boards open to publishing. Ask a moderator or admin for publishing access.", "error")
             return
         self.say("Choose a board for this release.")
         t = self.theme

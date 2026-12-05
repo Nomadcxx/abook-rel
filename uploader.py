@@ -349,7 +349,7 @@ class Uploader:
         caps = self.forum().ok(self.forum().request("GET", "/capabilities"), "Checking the forum account")
         if "releases:publish" not in caps.get("scopes", []):
             raise UploaderError("This forum key cannot publish releases yet. Publishing needs the Uploader rank and a publishing grant "
-                                "from staff; the API keys section of your Security page on the forum says which is missing. "
+                                "from a moderator or admin; the API keys section of your Security page on the forum says which is missing. "
                                 "A full key starts publishing once both are in place; a read-only key never does.")
         board = self.store.setting("board")
         if board not in [b["slug"] for b in caps.get("boards", [])]:
