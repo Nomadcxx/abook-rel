@@ -2,14 +2,16 @@
 """abook release uploader: headless job runner.
 
     uploader.py setup
-    uploader.py prepare --title "Book" --file book.m4b
-    uploader.py start JOB_ID | resume JOB_ID | status JOB_ID
+    uploader.py prepare --title "Book" --file book.m4b | prepare-folder PARENT
+    uploader.py start JOB_ID | resume JOB_ID | status JOB_ID | run-queue
     uploader.py check-nzb JOB_ID PATH [--from-index]
 
-Each job moves through draft, prepared, uploading, waiting_index, ready,
-publishing and published or pending_approval. Every phase is saved before the
-external operation it guards, so a closed or crashed app resumes without a
-second Usenet upload or a second forum post.
+Each job moves through draft, prepared, uploading, ready, publishing and
+published or pending_approval. With publish_after=index it waits in
+waiting_index between uploading and ready; otherwise the index check carries on
+after publishing. Every phase is saved before the external operation it guards,
+so a closed or crashed app resumes without a second Usenet upload or a second
+forum post.
 """
 
 from __future__ import annotations
@@ -43,8 +45,15 @@ FORUM_URL = "https://abook.link"
 KEY_PREFIX = "abook_"  # DeveloperAccess::TOKEN_PREFIX on the forum
 KEY_HELP = "Create one on the forum under your avatar > Settings > Security > API keys, as a full key rather than read-only."
 INDEX_GIVE_UP_DAYS = 14
+INDEX_ALERT_HOURS = 6
+FRESH_NOTE = "Freshly uploaded: indexers can take up to 2 hours to list new posts."
+INDEX_ALERT = (f"No index has listed this release {INDEX_ALERT_HOURS} hours after the upload. Search an index such as Binsearch "
+               "for it and import its NZB; if it isn't listed, upload the book again as a reply to the thread.")
 STATES = ("draft", "prepared", "uploading", "upload_uncertain", "waiting_index", "ready", "publishing",
           "published", "pending_approval", "paused", "error")
+DONE_STATES = ("published", "pending_approval")
+# States whose next_check_at schedules work the runner does on its own.
+CHECK_STATES = ("waiting_index", "publishing", *DONE_STATES)
 SECRET_SETTINGS = ("forum_key", "usenet_password", "nzbindex_key")
 
 
@@ -237,8 +246,20 @@ class Store:
     def event(self, job_id: str, state: str, note: str | None) -> None:
         self.execute("INSERT INTO events (job_id, at, state, note) VALUES (?, ?, ?, ?)", (job_id, now(), state, note))
 
-    def latest(self) -> list[dict]:
-        return [dict(r) for r in self.execute("SELECT id, state, reason, title, updated_at FROM jobs ORDER BY updated_at DESC LIMIT 20")]
+    def latest(self, limit: int = 30) -> list[dict]:
+        """The newest jobs first."""
+        return [{**dict(r), "data": json.loads(r["data"])} for r in self.execute("SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (limit,))]
+
+    def due(self, states: tuple[str, ...], at: float) -> list[dict]:
+        """Jobs in states, and jobs whose scheduled check is due at at, oldest first."""
+        marks = lambda values: ",".join("?" * len(values))
+        rows = self.execute(f"SELECT * FROM jobs WHERE state IN ({marks(states)}) OR (state IN ({marks(CHECK_STATES)}) "
+                            "AND next_check_at IS NOT NULL AND next_check_at <= ?) ORDER BY created_at", (*states, *CHECK_STATES, at))
+        return [{**dict(r), "data": json.loads(r["data"])} for r in rows]
+
+    def delete(self, job_id: str) -> None:
+        self.execute("DELETE FROM events WHERE job_id = ?", (job_id,))
+        self.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
 
     def job_dir(self, job_id: str) -> Path:
         path = self.root / "jobs" / job_id
@@ -276,6 +297,7 @@ class Uploader:
         self.store, self.vault, self.out = store, vault, out
         self._forum, self._index = forum, index
         self.current: usenet.NyuuProcess | None = None
+        self.active_job: str | None = None  # the job run_queue is advancing
 
     # configuration
 
@@ -451,6 +473,7 @@ class Uploader:
             "group": self.store.setting("group"),
             "msgidPrefix": media.new_identifier()[:16],
             "forumKey": str(uuid.uuid4()),
+            "publishAfter": self.store.setting("publish_after") or "upload",
             "upload": 0,
             "attempt": 0,
         }
@@ -470,13 +493,52 @@ class Uploader:
             job = self.store.get(job_id)
             if recheck and job["state"] in ("waiting_index", "paused"):
                 job = self.store.save(job, "waiting_index", "manual recheck", now())
+            elif recheck and index_pending(job):
+                job = self.store.save(job, job["state"], "manual recheck", now())
             elif recheck and job["state"] == "upload_uncertain":
                 job = self._reconcile(job)
             job = self._advance(job)
-            while wait and job["state"] == "waiting_index":
-                usenet.wait_until(job["next_check_at"] or now())
+            while wait and job["state"] in CHECK_STATES and job["next_check_at"]:
+                usenet.wait_until(job["next_check_at"])
                 job = self._advance(self.store.get(job_id))
             return job
+
+    def due_jobs(self, start: bool = False) -> list[dict]:
+        """Jobs the runner can advance now on its own, oldest first. With start, queued jobs that have not uploaded yet too."""
+        states = ("ready", "uploading", *(("draft", "prepared") if start else ()))
+        # An upload left in "uploading" is due once its process has gone, to be reconciled from its NZB.
+        return [j for j in self.store.due(states, now())
+                if j["state"] != "uploading" or (self.current is None and not usenet.process_alive(j["data"].get("pid")))]
+
+    def run_queue(self, start: bool = False) -> list[str]:
+        """Advance every job with work due, oldest first, one at a time. With start, queued jobs are built, uploaded and
+        published in turn. A job that fails keeps its state with the problem as its status and the queue moves on.
+        Returns the problems."""
+        problems, seen = [], set()
+        with runner_lock(self.store.root):
+            while job := next((j for j in self.due_jobs(start) if j["id"] not in seen), None):
+                seen.add(job["id"])
+                self.active_job = job["id"]
+                try:
+                    self._advance(job)
+                except (UploaderError, media.MediaError, usenet.UsenetError, ConnectionError) as exc:
+                    job = self.store.get(job["id"])
+                    self.store.save(job, None, str(exc), job["next_check_at"])
+                    problems.append(f"{job['title']}: {exc}")
+                finally:
+                    self.active_job = None
+        return problems
+
+    def discard(self, job_id: str) -> None:
+        """Remove a job that has not started uploading, with its protected values and files."""
+        with runner_lock(self.store.root):
+            job = self.store.get(job_id)
+            if job["state"] not in ("draft", "prepared"):
+                raise UploaderError("Only a job that has not started uploading can be removed.")
+            for name in ("search", "password"):
+                self.vault.delete(f"job:{job_id}:{name}")
+            shutil.rmtree(self.store.root / "jobs" / job_id, ignore_errors=True)
+            self.store.delete(job_id)
 
     def _advance(self, job: dict) -> dict:
         """Run each step whose phase was durably recorded, stopping at anything that needs the uploader."""
@@ -501,6 +563,13 @@ class Uploader:
                 job = self._publish(job)
                 if job["state"] == "publishing":
                     return job
+            elif state in DONE_STATES:
+                # Published before an index listed it: the index check carries on until it finds the release or gives up.
+                if job["next_check_at"] and job["next_check_at"] <= now():
+                    job = self._check_index(job)
+                if not job["next_check_at"] and job["data"].get("index"):
+                    self._remove_release_files(job)
+                return job
             else:
                 return job
 
@@ -557,7 +626,21 @@ class Uploader:
         job["data"]["originalNzb"] = str(nzb_path)
         job["data"]["uploadedAt"] = now()
         job["data"]["attempt"] = 0
+        if job["data"].get("publishAfter") == "upload":
+            return self._publish_unindexed(job, "uploaded; publishing before the index lists it")
         return self.store.save(job, "waiting_index", "uploaded; waiting for the index", now() + 300)
+
+    def _publish_unindexed(self, job: dict, reason: str) -> dict:
+        """A confirmed upload is published before any index lists it. The post tells readers so, and the index check
+        carries on after publishing. Weaker than index-first: it can't catch a provider that accepted the articles and
+        never propagated them, which is what the background check and INDEX_ALERT are for."""
+        job["data"]["manifest"]["forumRequest"]["release"]["notes"] = FRESH_NOTE
+        job["data"]["indexStatus"] = "pending"
+        return self.store.save(job, "ready", reason)
+
+    def _remove_release_files(self, job: dict) -> None:
+        """The release volumes, once the job is published and indexed. The manifest and NZBs stay."""
+        shutil.rmtree(self.store.root / "jobs" / job["id"] / "release", ignore_errors=True)
 
     def _interrupted_upload(self, job: dict) -> dict:
         _, config_path, nzb_path = self._paths(job)
@@ -567,7 +650,7 @@ class Uploader:
         if nzb_path.exists():
             with contextlib.suppress(usenet.UsenetError):
                 job = self._uploaded(job, nzb_path)
-                if job["state"] == "waiting_index":
+                if job["state"] != "upload_uncertain":
                     return job
         return self.store.save(job, "upload_uncertain", "The upload was interrupted. Check the index or import an NZB before uploading again")
 
@@ -586,32 +669,45 @@ class Uploader:
             return self._advance(job)
 
     def _check_index(self, job: dict) -> dict:
+        """Before publishing, a complete find makes the job ready. A published job keeps its state either way."""
         index = self.index()
         data = job["data"]
         if index is None:
             data["indexStatus"] = "unavailable"
-            return self.store.save(job, "waiting_index", "No NZBIndex key: search an independent index and run check-nzb", now() + 86400)
+            return self._not_indexed(job, "No index key: search an independent index and run check-nzb", now() + 86400)
         try:
             found = index.find(self._secret(job, "search"), data["group"])
         except usenet.RateLimited as exc:
             data["attempt"] += 1
             data["indexStatus"] = "unavailable"
-            return self.store.save(job, "waiting_index", "index rate limited", now() + usenet.next_check_delay(data["attempt"], exc.retry_after))
+            return self._not_indexed(job, "index rate limited", now() + usenet.next_check_delay(data["attempt"], exc.retry_after))
         except usenet.UsenetError as exc:
             data["attempt"] += 1
             data["indexStatus"] = "unavailable"
-            return self.store.save(job, "waiting_index", f"index unavailable: {exc}", now() + usenet.next_check_delay(data["attempt"]))
+            return self._not_indexed(job, f"index unavailable: {exc}", now() + usenet.next_check_delay(data["attempt"]))
         coverage = usenet.check_coverage(data["manifest"], found)
         if coverage.ready:
-            data["index"] = "nzbindex"
-            data["indexStatus"] = "ready"
-            return self.store.save(job, "ready", "found complete on NZBIndex")
+            return self._indexed(job, index.name, f"found complete on {index.name}")
         data["attempt"] += 1
         data["indexStatus"] = "pending"
         if now() - data.get("uploadedAt", now()) > INDEX_GIVE_UP_DAYS * 86400:
-            return self.store.save(job, "paused", "The index has not shown the complete release. Recheck or import an NZB")
-        state = "waiting_index" if not coverage.problems else "paused"
-        return self.store.save(job, state, coverage.summary(), now() + usenet.next_check_delay(data["attempt"]))
+            return self._not_indexed(job, "The index has not shown the complete release. Recheck or import an NZB", None, pause=True)
+        return self._not_indexed(job, coverage.summary(), now() + usenet.next_check_delay(data["attempt"]), pause=bool(coverage.problems))
+
+    def _not_indexed(self, job: dict, reason: str, next_check_at: float | None, pause: bool = False) -> dict:
+        """Before publishing, wait for the next check, or pause when the uploader must look. A published job keeps its
+        state, and its checks stop INDEX_GIVE_UP_DAYS after the upload."""
+        if job["state"] in DONE_STATES:
+            if now() - job["data"].get("uploadedAt", now()) > INDEX_GIVE_UP_DAYS * 86400:
+                next_check_at = None
+            return self.store.save(job, job["state"], reason, next_check_at)
+        return self.store.save(job, "paused" if pause else "waiting_index", reason, next_check_at)
+
+    def _indexed(self, job: dict, source: str, reason: str) -> dict:
+        """The release is confirmed on an index: ready to publish, or, once published, done."""
+        job["data"]["index"] = source
+        job["data"]["indexStatus"] = "ready"
+        return self.store.save(job, job["state"] if job["state"] in DONE_STATES else "ready", reason)
 
     def _reconcile(self, job: dict) -> dict:
         """Look for an uncertain upload on the index by its exact Message-IDs instead of posting again."""
@@ -625,15 +721,13 @@ class Uploader:
         if not coverage.ready:
             return self.store.save(job, "upload_uncertain", "The index does not show the whole upload: " + coverage.summary())
         job["data"]["uploadedAt"] = now()
-        job["data"]["index"] = "nzbindex"
-        job["data"]["indexStatus"] = "ready"
-        return self.store.save(job, "ready", "the index shows the complete upload")
+        return self._indexed(job, index.name, "the index shows the complete upload")
 
     def check_nzb(self, job_id: str, path: Path, from_index: bool) -> dict:
         """Verify an NZB from another index. Coverage is checked; the origin is the uploader's word."""
         with runner_lock(self.store.root):
             job = self.store.get(job_id)
-            if job["state"] not in ("waiting_index", "paused", "upload_uncertain"):
+            if job["state"] not in ("waiting_index", "paused", "upload_uncertain") and not index_pending(job):
                 raise UploaderError(f"Job {job_id} is {job['state']}.")
             data = path.read_bytes() if path.stat().st_size <= usenet.MAX_NZB_BYTES else b""
             coverage = usenet.check_coverage(job["data"]["manifest"], [usenet.parse_nzb(data)])
@@ -641,12 +735,15 @@ class Uploader:
                 return self.store.save(job, job["state"], "Imported NZB: " + coverage.summary(), job["next_check_at"])
             if job["state"] == "upload_uncertain":
                 job["data"]["uploadedAt"] = now()
-            if not from_index:
-                # Recoverable, but readers still need a working search.
-                return self.store.save(job, "waiting_index", "The NZB covers the release, but only an index search shows readers can find it", now() + 3600)
-            job["data"]["index"] = "manual"
-            job = self.store.save(job, "ready", "an independently indexed NZB covers the release")
-            return self._advance(job)
+            if from_index:
+                return self._advance(self._indexed(job, "manual", "an independently indexed NZB covers the release"))
+            if job["state"] == "upload_uncertain" and job["data"].get("publishAfter") == "upload":
+                return self._advance(self._publish_unindexed(job, "an NZB covers the upload"))
+            # Recoverable, but readers still need a working search.
+            reason = "The NZB covers the release, but only an index search shows readers can find it"
+            if job["state"] in DONE_STATES:
+                return self.store.save(job, job["state"], reason, job["next_check_at"])
+            return self.store.save(job, "waiting_index", reason, now() + 3600)
 
     def _publish(self, job: dict) -> dict:
         data = job["data"]
@@ -671,7 +768,8 @@ class Uploader:
             data["receipt"] = response.body
             data.pop("outcomeUnknown", None)
             state = "pending_approval" if response.body.get("moderation") == "pending_approval" else "published"
-            return self.store.save(job, state, response.body.get("url"))
+            # Published before an index listed it: keep checking the index in the background.
+            return self.store.save(job, state, response.body.get("url"), None if data.get("index") else now() + 300)
         if response.status >= 500:
             data["outcomeUnknown"] = True
         if response.status == 429 or response.status >= 500:
@@ -715,10 +813,20 @@ def _fold(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", text.casefold()).strip()
 
 
+def index_pending(job: dict) -> bool:
+    """Published before an index confirmed it, so an index check or NZB import can still confirm it."""
+    return job["state"] in DONE_STATES and not job["data"].get("index")
+
+
+def index_overdue(job: dict) -> bool:
+    """Published before an index listed it, and still not listed INDEX_ALERT_HOURS after the upload."""
+    return index_pending(job) and now() - job["data"].get("uploadedAt", now()) > INDEX_ALERT_HOURS * 3600
+
+
 # Command line --------------------------------------------------------------
 
 NEXT_ACTION = {
-    "draft": "start JOB_ID to build and upload the release",
+    "draft": "start JOB_ID, or run-queue for every queued job, to build and upload the release",
     "prepared": "start JOB_ID to upload",
     "uploading": "resume JOB_ID after the previous run has stopped",
     "upload_uncertain": "resume JOB_ID --recheck to look on the index, check-nzb JOB_ID PATH --from-index, or retry-upload JOB_ID to post again",
@@ -737,13 +845,24 @@ def describe(job: dict) -> str:
         lines.append(f"  Subject: {data['subject']}")
     if job.get("reason"):
         lines.append(f"  Status: {job['reason']}")
-    if job.get("next_check_at") and job["state"] in ("waiting_index", "publishing"):
+    if job.get("next_check_at") and job["state"] in CHECK_STATES:
         lines.append(f"  Next check: {iso(job['next_check_at'])}")
     if receipt := data.get("receipt"):
         lines.append(f"  Forum post: {receipt.get('url')} ({receipt.get('moderation')})")
-    if action := NEXT_ACTION.get(job["state"]):
+    if index_overdue(job):
+        lines.append(f"  Attention: {INDEX_ALERT}")
+    if index_pending(job):
+        action = "resume JOB_ID --recheck, or check-nzb JOB_ID PATH --from-index" + ("" if job.get("next_check_at") else "; checks have stopped")
+    else:
+        action = NEXT_ACTION.get(job["state"])
+    if action:
         lines.append("  Next: " + action.replace("JOB_ID", job["id"]))
     return "\n".join(lines)
+
+
+def list_line(job: dict) -> str:
+    mark = "!" if job["state"] in ("upload_uncertain", "paused", "error") or index_overdue(job) else " "
+    return f"{mark} {job['id']}  {job['state']:<16} {iso(job['updated_at'])}  {job['title']}"
 
 
 def setup(store: Store, vault: Vault) -> None:
@@ -757,7 +876,10 @@ def setup(store: Store, vault: Vault) -> None:
         "usenet_connections": ask("Connections", "usenet_connections", "3"),
         "group": ask("Newsgroup", "group", "alt.binaries.audiobooks"),
         "poster": ask("Poster name and address", "poster", "abook uploader <uploader@abook.invalid>"),
+        "publish_after": ask("Publish after the upload or after the index lists it (upload/index)", "publish_after", "upload"),
     }
+    if values["publish_after"] not in ("upload", "index"):
+        raise UploaderError("Answer upload or index.")
     for name in ("ffprobe", "7z", "par2", "nyuu"):
         values[f"tool_{name}"] = ask(f"{name} executable", f"tool_{name}", shutil.which(name) or name)
     values["usenet_ssl"] = "1"
@@ -779,6 +901,36 @@ def setup(store: Store, vault: Vault) -> None:
     print("Setup complete.")
 
 
+def prepare_folder(app: Uploader, parent: Path) -> int:
+    """Queue every book in parent. A book that needs a decision is reported and left for prepare."""
+    books = media.book_folders(parent)
+    if not books:
+        raise UploaderError("No subfolder of that folder holds audio files.")
+    skipped = 0
+    for title, files in books:
+        try:
+            job = app.prepare(title, files)
+            print(f"{job['id']}  {job['data']['subject']}")
+        except (UploaderError, media.MediaError) as exc:
+            skipped += 1
+            print(f"Skipped {title}: {exc}", file=sys.stderr)
+    print(f"Queued {len(books) - skipped} of {len(books)}. Prepare skipped books on their own with prepare, then run run-queue.")
+    return 0 if not skipped else 2
+
+
+def run_queue(app: Uploader, wait: bool) -> int:
+    problems = app.run_queue(start=True)
+    while wait and (pending := [j["next_check_at"] for j in app.store.latest(1000) if j["state"] in CHECK_STATES and j["next_check_at"]]):
+        usenet.wait_until(min(pending))
+        problems += app.run_queue()
+    for problem in problems:
+        print(f"Problem: {problem}", file=sys.stderr)
+    jobs = app.store.latest()
+    for job in jobs:
+        print(list_line(job))
+    return 0 if not problems and not any(list_line(j).startswith("!") for j in jobs) else 2
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="uploader.py", description="abook release uploader")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -791,6 +943,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--choose", type=int)
     p.add_argument("--accept-duplicate", action="store_true")
     p.add_argument("--discussion")
+    sub.add_parser("prepare-folder", help="prepare one job per subfolder, each holding one book's audio").add_argument("parent", type=Path)
+    sub.add_parser("run-queue", help="build, upload and publish every queued job in turn, and run due index checks").add_argument(
+        "--wait", action="store_true", help="then keep running index checks until none is left")
+    sub.add_parser("discard", help="remove a job that has not started uploading").add_argument("job")
     for name in ("start", "status"):
         sub.add_parser(name).add_argument("job")
     r = sub.add_parser("resume")
@@ -821,6 +977,14 @@ def main(argv: list[str] | None = None) -> int:
             manual = {"author": args.author, "narrator": args.narrator, "series": args.series, "seriesNumber": args.series_number,
                       "year": args.year, "publisher": args.publisher, "description": args.description, "coverUrl": args.cover_url}
             job = app.prepare(args.title, args.file, manual, args.choose, args.accept_duplicate, args.discussion)
+        elif args.command == "prepare-folder":
+            return prepare_folder(app, args.parent)
+        elif args.command == "run-queue":
+            return run_queue(app, args.wait)
+        elif args.command == "discard":
+            app.discard(args.job)
+            print(f"Removed job {args.job}.")
+            return 0
         elif args.command == "start":
             job = app.start(args.job)
         elif args.command == "resume":
@@ -832,13 +996,13 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "retarget":
             job = app.retarget(args.job, args.board, args.discussion)
         elif args.command == "list":
-            for row in store.latest():
-                print(f"{row['id']}  {row['state']:<16} {iso(row['updated_at'])}  {row['title']}")
+            for job in store.latest():
+                print(list_line(job))
             return 0
         else:
             job = store.get(args.job)
         print(describe(job))
-        return 0 if job["state"] not in ("error", "upload_uncertain") else 2
+        return 0 if job["state"] not in ("error", "upload_uncertain") and not index_overdue(job) else 2
     except (UploaderError, media.MediaError, usenet.UsenetError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

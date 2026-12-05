@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """abook release uploader: desktop app.
 
-The window drives the same Uploader as the headless CLI on one worker thread.
-Results come back through a queue serviced with Tk's after(), so file, network
-and process work never blocks the interface. theme.py gives it the forum's look.
+The window drives the same Uploader as the headless CLI on one worker thread,
+which runs requests in order. Results come back through a queue serviced with
+Tk's after(), so file, network and process work never blocks the interface.
+theme.py gives it the forum's look.
 
     python3 desktop.py              the real app
     python3 desktop.py --prototype  the same screens against simulated job states
@@ -30,16 +31,24 @@ import uploader
 import usenet
 from theme import C
 
-STEPS = [
+# Steps for a job published once uploaded (the default), and for one that waits for the index first.
+STEPS_PUBLISH_FIRST = [
+    ("Prepare files", {"draft", "prepared"}),
+    ("Upload to Usenet", {"uploading", "upload_uncertain"}),
+    ("Publish on the forum", {"ready", "publishing", "error"}),
+    ("Find on an index", {"published", "pending_approval"}),
+]
+STEPS_INDEX_FIRST = [
     ("Prepare files", {"draft", "prepared"}),
     ("Upload to Usenet", {"uploading", "upload_uncertain"}),
     ("Wait for the index", {"waiting_index", "paused", "ready"}),
     ("Publish on the forum", {"publishing", "published", "pending_approval", "error"}),
 ]
-DONE_STATES = {"published", "pending_approval"}
+DONE_STATES = set(uploader.DONE_STATES)
+QUEUED = {"draft", "prepared"}
 ATTENTION = {"upload_uncertain", "paused", "error"}
 STATE_TEXT = {
-    "draft": "Ready to build the release files",
+    "draft": "Queued",
     "prepared": "Release files built and verified",
     "uploading": "Uploading to Usenet",
     "upload_uncertain": "Upload not confirmed",
@@ -60,7 +69,8 @@ BUSY_TEXT = {
 }
 # Job reasons the uploader records for its log that only restate STATE_TEXT.
 ROUTINE_REASONS = {"awaiting confirmation", "release files built and verified", "posting to Usenet", "sending the forum post",
-                   "uploaded; waiting for the index", "manual recheck", "retrying with a new destination"}
+                   "uploaded; waiting for the index", "uploaded; publishing before the index lists it", "manual recheck",
+                   "retrying with a new destination"}
 # Two columns of (section, note, fields); a field is (setting, label, secret). "board" is the board picker.
 SETUP_COLUMNS = [
     [("Forum", "Get a key on the forum: your avatar → Settings → Security → API keys. Create a full key, not a read-only "
@@ -73,12 +83,15 @@ SETUP_COLUMNS = [
     [("Usenet server", "", [("usenet_host", "Server", False), ("usenet_port", "TLS port", False), ("usenet_user", "Username", False),
                             ("usenet_password", "Password", True), ("usenet_connections", "Connections", False),
                             ("group", "Newsgroup", False)]),
-     ("Index", "Optional. Without a key, confirm each upload with an NZB from an index search.",
-      [("nzbindex_key", "NZBIndex API key", True)])],
+     ("Index", "Optional. With a key the app checks that an index lists each release; without one, confirm it with "
+               "Verify NZB and an NZB from an index search such as Binsearch.",
+      [("nzbindex_key", "NZBIndex API key", True), ("publish_after", "Publish", False)])],
 ]
+PUBLISH_CHOICES = (("upload", "As soon as the upload is confirmed"), ("index", "After an index lists the release"))
 # Three label and field pairs per row.
 SETUP_DEFAULTS = {"forum_url": uploader.FORUM_URL, "usenet_port": "563"}
-REVIEW_FIELDS = (("author", "Author"), ("narrator", "Narrator"), ("year", "Year"), ("series", "Series"), ("seriesNumber", "Number in series"))
+REVIEW_FIELDS = (("title", "Title"), ("author", "Author"), ("narrator", "Narrator"), ("year", "Year"), ("series", "Series"),
+                 ("seriesNumber", "Number in series"))
 
 
 def duration_text(seconds: float) -> str:
@@ -90,37 +103,64 @@ def board_choices(boards: list[dict]) -> dict[str, str]:
     return {f"{b['name']} ({b['slug']})": b["slug"] for b in boards}
 
 
+def job_steps(job: dict) -> tuple[list[str], int | None]:
+    """The job's step names and its current step, or None once every step is done."""
+    steps = STEPS_PUBLISH_FIRST if job["data"].get("publishAfter") == "upload" else STEPS_INDEX_FIRST
+    if job["state"] in DONE_STATES and not uploader.index_pending(job):
+        return [name for name, _ in steps], None
+    return [name for name, _ in steps], next((i for i, (_n, states) in enumerate(steps) if job["state"] in states), None)
+
+
+def needs_attention(job: dict) -> bool:
+    """Stuck until the uploader acts, including a published release no index has listed in time."""
+    stopped = uploader.index_pending(job) and not job["next_check_at"]
+    return job["state"] in ATTENTION or uploader.index_overdue(job) or stopped
+
+
+def job_status(job: dict) -> str:
+    text = STATE_TEXT.get(job["state"], job["state"])
+    if uploader.index_pending(job):
+        if uploader.index_overdue(job) or not job["next_check_at"]:
+            return text + " · not on an index yet"
+        return text + " · checking the index"
+    return text
+
+
 class Worker:
-    """One background thread at a time; callbacks run on the Tk thread."""
+    """Runs calls one at a time, in the order asked, on a background thread; callbacks run on the Tk thread."""
 
     def __init__(self, root: tk.Misc):
-        self.root, self.results, self.busy = root, queue.Queue(), False
+        self.root, self.tasks, self.results, self.pending = root, queue.Queue(), queue.Queue(), 0
+        threading.Thread(target=self._serve, daemon=True).start()
         root.after(100, self._poll)
 
-    def run(self, fn, *args, done=None, failed=None):
-        if self.busy:
-            return False
-        self.busy = True
+    @property
+    def busy(self) -> bool:
+        return self.pending > 0
 
-        def target():
+    def run(self, fn, *args, done=None, failed=None) -> None:
+        self.pending += 1
+        self.tasks.put((fn, args, done, failed))
+
+    def _serve(self):
+        while True:
+            fn, args, done, failed = self.tasks.get()
             try:
                 self.results.put((done, fn(*args), None))
             except Exception as exc:  # reported to the user on the Tk thread
                 self.results.put((failed, None, exc))
 
-        threading.Thread(target=target, daemon=True).start()
-        return True
-
     def _poll(self):
         try:
             while True:
                 callback, value, error = self.results.get_nowait()
-                self.busy = False
+                self.pending -= 1
                 if callback:
                     callback(error if error else value)
         except queue.Empty:
             pass
-        self.root.after(100, self._poll)
+        finally:
+            self.root.after(100, self._poll)
 
 
 class App(ttk.Frame):
@@ -131,8 +171,15 @@ class App(ttk.Frame):
         self.worker = Worker(root)
         self.review_data: dict | None = None
         self.job_id: str | None = None
+        self.working_on: str | None = None  # the job a run_job call is working on
         self.status_key: tuple | None = None
         self.actions_key: tuple | None = None
+        self.batch: list[tuple[str, list[Path]]] = []  # books from a folder still to review
+        self.batch_total, self.batch_skipped = 0, []
+        self.creating = False
+        self.queue_running = False  # Start queue was pressed and that run has not returned
+        self.preview_wanted = False
+        self.hold_until = 0.0  # background runs wait after a failure
         root.title("abook release uploader")
         root.geometry(f"{t.px(1000)}x{t.px(800)}")
         root.minsize(t.px(900), t.px(760))
@@ -155,7 +202,7 @@ class App(ttk.Frame):
         self.status = ttk.Label(status, text="", style="Status.TLabel", anchor="w")
         self.status.pack(side="left", fill="x", expand=True)
 
-        self.screens = {"Setup": self.build_setup(), "New release": self.build_new(), "Review": self.build_review(), "Job": self.build_job()}
+        self.screens = {"Setup": self.build_setup(), "New release": self.build_new(), "Review": self.build_review(), "Jobs": self.build_job()}
         self.root.bind("<Return>", self.on_return)
         self.root.after(1000, self.tick)
         self.start_screen()
@@ -183,7 +230,7 @@ class App(ttk.Frame):
         nav = ttk.Frame(header, style="Masthead.TFrame")
         nav.pack(side="right")
         self.nav = {}
-        for name in ("Setup", "New release", "Review", "Job"):
+        for name in ("Setup", "New release", "Review", "Jobs"):
             button = ttk.Button(nav, text=name, style="Nav.TButton", command=lambda n=name: self.show(n))
             button.pack(side="left", padx=(t.px(2), 0))
             self.nav[name] = button
@@ -240,12 +287,12 @@ class App(ttk.Frame):
         for key, button in self.nav.items():
             button.state(["selected"] if key == name else ["!selected"])
         self.current = name
-        if name == "Job":
+        if name == "Jobs":
             self.status_key = self.actions_key = None
-            self.refresh_job()
+            self.refresh_jobs()
 
     def on_return(self, _event):
-        action = {"New release": self.read_files, "Review": self.confirm}.get(self.current)
+        action = {"New release": self.read_files, "Review": self.review_primary}.get(self.current)
         if action and not isinstance(self.root.focus_get(), (ttk.Treeview, tk.Text)):
             action()
 
@@ -254,11 +301,11 @@ class App(ttk.Frame):
             self.show("Setup")
             self.say("Enter your forum key and Usenet details to begin.")
             return
-        unfinished = [j for j in self.app.store.latest() if j["state"] not in DONE_STATES]
+        unfinished = [j for j in self.app.store.latest() if j["state"] not in DONE_STATES or uploader.index_pending(j)]
         if unfinished:
             self.job_id = unfinished[0]["id"]
-            self.show("Job")
-            self.say(f"Reopened your current job: {unfinished[0]['title']}")
+            self.show("Jobs")
+            self.say(f"Reopened your jobs: {len(unfinished)} still need something.")
         else:
             self.show("New release")
             self.say("Enter a title and choose the audio files.")
@@ -296,7 +343,14 @@ class App(ttk.Frame):
                         row=row, column=0, columnspan=2, sticky="w", pady=(0, t.px(4)))
                     row += 1
                 for key, label, secret in fields:
-                    if key == "board":
+                    if key == "publish_after":
+                        self.publish_var = tk.StringVar(value=self.app.store.setting("publish_after") or "upload")
+                        ttk.Label(box, text=label).grid(row=row, column=0, sticky="nw", padx=(0, t.px(12)), pady=t.px(3))
+                        choices = ttk.Frame(box)
+                        choices.grid(row=row, column=1, sticky="w")
+                        for value, text in PUBLISH_CHOICES:
+                            ttk.Radiobutton(choices, text=text, variable=self.publish_var, value=value).pack(anchor="w")
+                    elif key == "board":
                         self.board_var = tk.StringVar(value=self.app.store.setting("board") or "")
                         self.board_box = self.labelled(box, row, label, ttk.Combobox(box, textvariable=self.board_var, state="readonly"))
                     else:
@@ -323,6 +377,7 @@ class App(ttk.Frame):
             self.fail(uploader.UploaderError("The port must be a number."), self.setup_entries["usenet_port"])
             return
         values["usenet_ssl"] = "1"
+        values["publish_after"] = self.publish_var.get()
         boards = getattr(self, "boards", {})
         if self.board_var.get() in boards:
             values["board"] = boards[self.board_var.get()]
@@ -357,7 +412,8 @@ class App(ttk.Frame):
         frame = ttk.Frame(self.body)
         frame.columnconfigure(1, weight=1)
         frame.rowconfigure(3, weight=1)
-        self.heading(frame, "New release", "Enter the book title and choose its audio: one M4B, or every MP3 track of one book.")
+        self.heading(frame, "New release", "Enter the book title and choose its audio: one M4B, or every MP3 track of one book. "
+                                           "To queue several books, add a folder that holds one subfolder per book.")
         self.title_var = tk.StringVar()
         self.title_entry = self.labelled(frame, 2, "Book title", ttk.Entry(frame, textvariable=self.title_var))
         ttk.Label(frame, text="Audio files").grid(row=3, column=0, sticky="nw", padx=(0, t.px(12)), pady=(t.px(14), 0))
@@ -376,6 +432,7 @@ class App(ttk.Frame):
         buttons = ttk.Frame(frame)
         buttons.grid(row=4, column=1, sticky="ew", pady=(t.px(12), 0))
         ttk.Button(buttons, text="Add files…", command=self.add_files).pack(side="left")
+        ttk.Button(buttons, text="Add a folder of books…", command=self.add_folder).pack(side="left", padx=(t.px(8), 0))
         ttk.Button(buttons, text="Remove selected", command=lambda: self.files.delete(*self.files.selection())).pack(side="left", padx=t.px(8))
         ttk.Button(buttons, text="Clear", command=lambda: self.files.delete(*self.files.get_children())).pack(side="left")
         ttk.Button(buttons, text="Continue", style="Primary.TButton", command=self.read_files).pack(side="right")
@@ -389,6 +446,40 @@ class App(ttk.Frame):
         if not self.files.exists(name):
             path = Path(name)
             self.files.insert("", "end", iid=name, text=path.name, values=(str(path.parent),))
+
+    def add_folder(self):
+        folder = filedialog.askdirectory(title="Choose a folder with one subfolder per book")
+        if not folder:
+            return
+        books = media.book_folders(Path(folder))
+        if not books:
+            self.fail(uploader.UploaderError("No subfolder there holds audio files. Give each book its own folder."))
+            return
+        self.batch, self.batch_total, self.batch_skipped = books, len(books), []
+        self.next_book()
+
+    def next_book(self):
+        """Review the next book from the folder, or show the queue once every book is reviewed."""
+        if not self.batch:
+            total, skipped = self.batch_total, self.batch_skipped
+            self.batch_total, self.batch_skipped = 0, []
+            self.show("Jobs")
+            note = f" Skipped {len(skipped)}: {skipped[0]}" + (" and more." if len(skipped) > 1 else "") if skipped else ""
+            self.say(f"Reviewed {total} books.{note}", "error" if skipped else "ok")
+            return
+        title, files = self.batch.pop(0)
+        self.title_var.set(title)
+        self.files.delete(*self.files.get_children())
+        for path in files:
+            self.add_file(str(path))
+        self.read_files()
+
+    def book_failed(self, error):
+        if not self.batch_total:
+            self.fail(error)
+            return
+        self.batch_skipped.append(f"{self.title_var.get()} ({error})")
+        self.next_book()
 
     def scrolled(self, parent, view) -> None:
         """A vertical scrollbar beside view in parent's grid, shown only while the content overflows."""
@@ -412,7 +503,7 @@ class App(ttk.Frame):
             self.fail(uploader.UploaderError("Add the audio files."), self.files)
             return
         self.say("Reading the files and looking up the book…", "busy")
-        self.worker.run(self.app.review, title, [Path(f) for f in self.files.get_children()], done=self.review_done, failed=self.fail)
+        self.worker.run(self.app.review, title, [Path(f) for f in self.files.get_children()], done=self.review_done, failed=self.book_failed)
 
     # Review
 
@@ -463,14 +554,39 @@ class App(ttk.Frame):
         actions = ttk.Frame(frame)
         actions.grid(row=9, column=0, sticky="ew")
         ttk.Button(actions, text="Check post", command=self.update_preview).pack(side="left")
-        self.confirm_button = ttk.Button(actions, text="Upload and publish", style="Primary.TButton", command=self.confirm)
-        self.confirm_button.pack(side="right")
+        self.review_buttons = ttk.Frame(actions)
+        self.review_buttons.pack(side="right")
+        self.confirm_button = ttk.Button(self.review_buttons, text="Upload and publish", style="Primary.TButton", command=self.confirm)
+        self.queue_button = ttk.Button(self.review_buttons, text="Add to queue", command=lambda: self.confirm(start=False))
+        self.skip_button = ttk.Button(self.review_buttons, text="Skip book", command=self.next_book)
         return frame
+
+    def update_review_buttons(self):
+        """In a folder of books, queue each one; the last review offers to start everything queued."""
+        queued = sum(1 for j in self.app.store.latest(1000) if j["state"] in QUEUED)
+        for button in (self.confirm_button, self.queue_button, self.skip_button):
+            button.pack_forget()
+        gap = self.theme.px(8)
+        if self.batch:
+            self.queue_button.configure(style="Primary.TButton")
+            self.queue_button.pack(side="right")
+        else:
+            self.confirm_button.configure(text=f"Upload and publish all {queued + 1}" if queued else "Upload and publish")
+            self.confirm_button.pack(side="right")
+            self.queue_button.configure(style="TButton")
+            self.queue_button.pack(side="right", padx=(0, gap))
+        if self.batch_total:
+            self.skip_button.pack(side="right", padx=(0, gap))
+
+    def review_primary(self):
+        self.confirm(start=not self.batch)
 
     def review_done(self, review):
         self.review_data = review
         audio = review["audio"]
-        self.summary.configure(text=f"{audio['format']} · {audio['tracks']} file(s) · {duration_text(audio['duration'])} · {media.human_size(audio['size'])}")
+        place = f"Book {self.batch_total - len(self.batch)} of {self.batch_total} · " if self.batch_total else ""
+        self.summary.configure(text=f"{place}{audio['format']} · {audio['tracks']} file(s) · {duration_text(audio['duration'])} · "
+                                    f"{media.human_size(audio['size'])}")
         self.editions.delete(*self.editions.get_children())
         self.editions.insert("", "end", iid="none", text="None of these (use file tags and my entries)")
         for i, s in enumerate(review["suggestions"]):
@@ -484,6 +600,7 @@ class App(ttk.Frame):
         self.reply_button.state(replies)
         self.duplicate_box.state(replies)
         self.target_var.set("thread")
+        self.update_review_buttons()
         self.show("Review")
         self.apply_edition()
         notes = []
@@ -525,8 +642,14 @@ class App(ttk.Frame):
         self.fail(error, self.field_entries["author"] if "author" in str(error).lower() else self.duplicate_box)
 
     def update_preview(self):
-        if not self.review_data or self.worker.busy:
+        if not self.review_data:
             return
+        if self.worker.busy:
+            # Checked once the worker is free (see tick), with the fields as they are then.
+            self.preview_wanted = True
+            self.subject.configure(text="The post is checked once the current step finishes.")
+            return
+        self.preview_wanted = False
         try:
             fields, discussion = self.fields()
         except uploader.UploaderError as exc:
@@ -543,37 +666,66 @@ class App(ttk.Frame):
             return f"reply to “{destination.get('subject')}”"
         return f"new thread on {destination.get('boardName') or destination.get('boardSlug')}"
 
-    def confirm(self):
-        if not self.review_data:
+    def confirm(self, start: bool = True):
+        """Save the reviewed book as a queued job; with start, run the queue, which handles every queued book in turn."""
+        if not self.review_data or self.creating:
             return
         try:
             fields, discussion = self.fields()
         except uploader.UploaderError as exc:
             self.field_error(exc)
             return
+        self.creating = True
         self.say("Preparing the job…", "busy")
 
-        def work():
-            job = self.app.create_job(self.review_data, fields, discussion)
+        def created(job):
+            self.creating = False
+            self.review_data = None
             self.job_id = job["id"]
-            return self.app.start(job["id"])
+            if start:
+                self.start_queue()
+                self.show("Jobs")
+            elif self.batch_total:
+                self.next_book()
+            else:
+                self.show("Jobs")
+                self.say("Added to the queue. Press Start queue when every book is in.", "ok")
 
-        if self.worker.run(work, done=self.job_step, failed=self.job_failed):
-            self.root.after(300, lambda: self.show("Job"))
+        def failed(error):
+            self.creating = False
+            self.fail(error)
 
-    # Job
+        self.worker.run(self.app.create_job, self.review_data, fields, discussion, done=created, failed=failed)
+
+    # Jobs
 
     def build_job(self):
         t = self.theme
         frame = ttk.Frame(self.body)
         frame.columnconfigure(0, weight=1)
-        frame.rowconfigure(4, weight=1)
-        self.job_title = ttk.Label(frame, text="", style="Title.TLabel", wraplength=t.px(880), justify="left")
-        self.job_title.grid(row=0, column=0, sticky="w")
+        frame.rowconfigure(6, weight=1)
+        top = ttk.Frame(frame)
+        top.grid(row=0, column=0, sticky="ew")
+        ttk.Label(top, text="Jobs", style="Title.TLabel").pack(side="left")
+        self.start_button = ttk.Button(top, text="Start queue", style="Primary.TButton", command=self.start_queue)
+        box = ttk.Frame(frame)
+        box.grid(row=1, column=0, sticky="ew", pady=(t.px(10), 0))
+        box.columnconfigure(0, weight=1)
+        self.job_list = ttk.Treeview(box, columns=("status", "updated"), height=5, selectmode="browse")
+        for column, text, width in (("#0", "Release", 430), ("status", "Status", 300), ("updated", "Updated", 110)):
+            self.job_list.heading(column, text=text, anchor="w")
+            self.job_list.column(column, width=t.px(width), stretch=column == "#0")
+        self.job_list.tag_configure("attention", foreground=C["error"])
+        self.job_list.tag_configure("done", foreground=C["muted"])
+        self.job_list.grid(row=0, column=0, sticky="ew")
+        self.scrolled(box, self.job_list)
+        self.job_list.bind("<<TreeviewSelect>>", self.select_job)
+        self.job_title = ttk.Label(frame, text="", style="Strong.TLabel", wraplength=t.px(880), justify="left")
+        self.job_title.grid(row=2, column=0, sticky="w", pady=(t.px(16), 0))
         steps = ttk.Frame(frame)
-        steps.grid(row=1, column=0, sticky="ew", pady=(t.px(18), t.px(16)))
+        steps.grid(row=3, column=0, sticky="ew", pady=(t.px(12), t.px(14)))
         self.step_labels, self.step_lines = [], []
-        for i, (name, _states) in enumerate(STEPS):
+        for i, (name, _states) in enumerate(STEPS_PUBLISH_FIRST):
             if i:
                 line = t.rule(steps, height=t.px(2))
                 line.grid(row=0, column=2 * i - 1, sticky="ew", padx=t.px(12))
@@ -583,22 +735,62 @@ class App(ttk.Frame):
             label.grid(row=0, column=2 * i)
             self.step_labels.append(label)
         self.reason_panel, self.job_reason = self.panel(frame)
-        self.reason_panel.grid(row=2, column=0, sticky="ew")
-        self.section(frame, 3, "Activity", span=1, top=16)
-        self.log = tk.Text(frame, height=8, state="disabled", wrap="word")
+        self.reason_panel.grid(row=4, column=0, sticky="ew")
+        self.section(frame, 5, "Activity", span=1, top=14)
+        self.log = tk.Text(frame, height=4, state="disabled", wrap="word")
         t.text(self.log)
-        self.log.grid(row=4, column=0, sticky="nsew")
+        self.log.grid(row=6, column=0, sticky="nsew")
         self.log_text = None
         self.actions = ttk.Frame(frame)
-        self.actions.grid(row=5, column=0, sticky="ew", pady=(t.px(14), 0))
+        self.actions.grid(row=7, column=0, sticky="ew", pady=(t.px(14), 0))
         return frame
 
-    def job_step(self, job):
-        self.refresh_job()
+    def select_job(self, _event):
+        selected = self.job_list.selection()
+        if selected and selected[0] != self.job_id:
+            self.job_id = selected[0]
+            self.status_key = self.actions_key = None
+            self.refresh_job()
+
+    def job_step(self, _job):
+        self.working_on = None
+        self.refresh_jobs()
 
     def job_failed(self, error):
-        self.refresh_job()
+        self.working_on = None
+        self.refresh_jobs()
         self.fail(error)
+
+    def refresh_jobs(self):
+        """The job list, newest first, then the selected job."""
+        jobs = self.app.store.latest()
+        ids = [j["id"] for j in jobs]
+        for iid in set(self.job_list.get_children()) - set(ids):
+            self.job_list.delete(iid)
+        for position, job in enumerate(jobs):
+            row = {"text": job["data"].get("subject") or job["title"],
+                   "values": (job_status(job), time.strftime("%d %b %H:%M", time.localtime(job["updated_at"]))),
+                   "tags": ("attention",) if needs_attention(job) else ("done",) if job_steps(job)[1] is None else ()}
+            if self.job_list.exists(job["id"]):
+                self.job_list.item(job["id"], **row)
+                if self.job_list.index(job["id"]) != position:
+                    self.job_list.move(job["id"], "", position)
+            else:
+                self.job_list.insert("", position, iid=job["id"], **row)
+        if self.job_id not in ids:
+            self.job_id = ids[0] if ids else None
+            self.status_key = self.actions_key = None
+        if self.job_id and self.job_list.selection() != (self.job_id,):
+            self.job_list.selection_set(self.job_id)
+            self.job_list.see(self.job_id)
+        queued = sum(1 for j in self.app.store.latest(1000) if j["state"] in QUEUED)
+        if queued and not self.queue_running:
+            self.start_button.configure(text=f"Start queue ({queued})")
+            self.start_button.state(["disabled"] if self.worker.busy else ["!disabled"])
+            self.start_button.pack(side="right")
+        else:
+            self.start_button.pack_forget()
+        self.refresh_job()
 
     def refresh_job(self):
         if not self.job_id:
@@ -608,23 +800,31 @@ class App(ttk.Frame):
         job = self.app.store.get(self.job_id)
         state = job["state"]
         self.job_title.configure(text=job["data"].get("subject") or job["title"])
-        current = next((i for i, (_n, states) in enumerate(STEPS) if state in states), None)
-        for i, label in enumerate(self.step_labels):
-            if state in DONE_STATES or (current is not None and i < current):
+        names, current = job_steps(job)
+        attention = needs_attention(job)
+        for i, (label, name) in enumerate(zip(self.step_labels, names)):
+            if current is None or i < current:
                 icon, style = "done", "StepDone.TLabel"
             elif i == current:
-                icon, style = ("attention" if state in ATTENTION else "now"), "StepNow.TLabel"
+                icon, style = ("attention" if attention else "now"), "StepNow.TLabel"
             else:
                 icon, style = "todo", "Step.TLabel"
-            label.configure(image=self.theme.steps[icon], style=style)
+            label.configure(text=name, image=self.theme.steps[icon], style=style)
         for i, line in enumerate(self.step_lines, 1):
-            reached = state in DONE_STATES or (current is not None and i <= current)
-            line.configure(background=C["good" if reached else "rule"])
-        busy = self.worker.busy
+            line.configure(background=C["good" if current is None or i <= current else "rule"])
+        busy = self.worker.busy and self.job_id in (self.working_on, self.app.active_job)
         working = busy and BUSY_TEXT.get(state)
         headline = working or STATE_TEXT.get(state, state)
         detail = job.get("reason")
-        if detail and not working and detail not in ROUTINE_REASONS and state not in DONE_STATES:
+        if uploader.index_pending(job):
+            if uploader.index_overdue(job):
+                text = f"{headline}. {uploader.INDEX_ALERT}"
+            elif not job["next_check_at"]:
+                text = (f"{headline}, but no index has listed it and the checks have stopped. Search Binsearch for it and use "
+                        "Verify NZB, or upload the book again as a reply to the thread.")
+            else:
+                text = f"{headline}. Waiting for an index to list it; next check {time.strftime('%H:%M', time.localtime(job['next_check_at']))}."
+        elif detail and not working and detail not in ROUTINE_REASONS and state not in DONE_STATES:
             # Kept verbatim: it can quote the search identifier, whose case matters.
             text = f"{headline} — {detail}" + ("" if detail.endswith((".", "!", "?")) else ".")
         else:
@@ -632,8 +832,9 @@ class App(ttk.Frame):
         if state == "waiting_index" and job.get("next_check_at"):
             text += f" Next check {time.strftime('%H:%M', time.localtime(job['next_check_at']))}."
         self.job_reason.configure(text=text)
-        self.reason_panel.bar.configure(background=C["good" if state in DONE_STATES else "error" if state in ATTENTION else "signal"])
-        lines = list(self.app.current.lines) if self.app.current else job["data"].get("log", [])
+        self.reason_panel.bar.configure(background=C["error" if attention else "good" if state in DONE_STATES else "signal"])
+        uploading = self.app.current and state == "uploading"
+        lines = list(self.app.current.lines) if uploading else job["data"].get("log", [])
         log_text = "\n".join(lines[-40:])
         if log_text != self.log_text:
             self.log_text = log_text
@@ -643,14 +844,15 @@ class App(ttk.Frame):
             self.log.see("end")
             self.log.configure(state="disabled")
         # Rebuild the buttons only when they change, so hover and keyboard focus survive the 1 s refresh.
-        actions_key = (state, busy, bool(self.app.current), bool(job["data"].get("receipt")), "rejected" in job["data"])
+        actions_key = (self.job_id, state, self.worker.busy, bool(uploading), bool(job["data"].get("receipt")), "rejected" in job["data"],
+                       uploader.index_pending(job))
         if actions_key != self.actions_key:
             self.actions_key = actions_key
             self.render_actions(job)
         # Rewrite the status line only when the job moves on, so a reported error stays readable.
-        if (state, busy) != self.status_key:
-            self.status_key = (state, busy)
-            kind = "busy" if busy else "ok" if state in DONE_STATES else "error" if state in ATTENTION else "info"
+        if (self.job_id, state, busy, attention) != self.status_key:
+            self.status_key = (self.job_id, state, busy, attention)
+            kind = "busy" if busy else "error" if attention else "ok" if state in DONE_STATES else "info"
             self.say(headline + ("…" if busy else ""), kind)
 
     def render_actions(self, job):
@@ -659,17 +861,17 @@ class App(ttk.Frame):
         state, busy = job["state"], self.worker.busy
         gap = self.theme.px(8)
 
-        def add(text, command, side="left", primary=False):
+        def add(text, command, side="left", primary=False, worker=True):
             button = ttk.Button(self.actions, text=text, command=command, style="Primary.TButton" if primary else "TButton")
             button.pack(side=side, padx=(0, gap) if side == "left" else (gap, 0))
-            if busy and text != "Stop upload":
+            if busy and worker:  # actions that need the worker wait until it is free
                 button.state(["disabled"])
 
         if state == "uploading" and self.app.current:
-            add("Stop upload", self.stop_upload)
-        if state in ("draft", "prepared"):
-            add("Start", lambda: self.run_job(self.app.start), primary=True)
-        if state in ("waiting_index", "paused", "upload_uncertain"):
+            add("Stop upload", self.stop_upload, worker=False)
+        if state in QUEUED:
+            add("Remove from queue", self.remove_job)
+        if state in ("waiting_index", "paused", "upload_uncertain") or uploader.index_pending(job):
             add("Check again", lambda: self.run_job(lambda j: self.app.resume(j, recheck=True)))
             add("Verify NZB…", self.verify_nzb)
         if state == "upload_uncertain":
@@ -679,14 +881,38 @@ class App(ttk.Frame):
         if state == "error" and "rejected" in job["data"]:
             add("Change board…", self.change_board, primary=True)
         if receipt := job["data"].get("receipt"):
-            add("Open forum post", lambda: webbrowser.open(receipt["url"]), side="right", primary=True)
+            add("Open forum post", lambda: webbrowser.open(receipt["url"]), side="right", primary=True, worker=False)
         if state in DONE_STATES or state == "error":
-            add("New release", lambda: self.show("New release"), side="right")
+            add("New release", lambda: self.show("New release"), side="right", worker=False)
 
     def run_job(self, fn):
         self.say("Working…", "busy")
+        self.working_on = self.job_id
         self.worker.run(fn, self.job_id, done=self.job_step, failed=self.job_failed)
-        self.refresh_job()
+        self.refresh_jobs()
+
+    def start_queue(self):
+        self.queue_running = True
+        self.say("Working through the queue…", "busy")
+        self.worker.run(self.app.run_queue, True, done=self.queue_done, failed=self.queue_failed)
+
+    def queue_done(self, problems):
+        self.queue_running = False
+        self.status_key = None
+        if self.current == "Jobs":
+            self.refresh_jobs()
+        if problems:
+            self.say(problems[0] + (f" ({len(problems) - 1} more in the job list.)" if len(problems) > 1 else ""), "error")
+
+    def queue_failed(self, error):
+        self.queue_running = False
+        self.hold_until = time.time() + 60
+        self.status_key = None
+        self.fail(error)
+
+    def remove_job(self):
+        if messagebox.askyesno("Remove from queue", "Remove this book from the queue?\n\nNothing has been uploaded for it yet."):
+            self.run_job(self.app.discard)
 
     def stop_upload(self):
         if messagebox.askyesno("Stop upload", "Stop the local upload?\n\nArticles the server already accepted stay posted and cannot be withdrawn from here."):
@@ -744,13 +970,14 @@ class App(ttk.Frame):
         box.bind("<<ComboboxSelected>>", lambda _e: button.state(["!disabled"]))
 
     def tick(self):
-        """Refresh the job view and run index checks that have come due while the app is open."""
-        if self.current == "Job" and self.job_id:
-            self.refresh_job()
-            job = self.app.store.get(self.job_id)
-            due = job["state"] in ("waiting_index", "publishing") and (job.get("next_check_at") or 0) <= time.time()
-            if due and not self.worker.busy:
-                self.worker.run(self.app.resume, self.job_id, done=self.job_step, failed=self.job_failed)
+        """Refresh the jobs, and run index checks and retries that have come due while the app is open."""
+        if self.current == "Jobs":
+            self.refresh_jobs()
+        if not self.worker.busy:
+            if self.preview_wanted and self.current == "Review":
+                self.update_preview()
+            elif time.time() >= self.hold_until and self.app.due_jobs():
+                self.worker.run(self.app.run_queue, done=self.queue_done, failed=self.queue_failed)
         self.root.after(1000, self.tick)
 
 

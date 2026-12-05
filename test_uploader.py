@@ -326,6 +326,8 @@ class FakeForum:
 
 
 class FakeIndex:
+    name = "Fake index"
+
     def __init__(self):
         self.nzbs = []
         self.calls = 0
@@ -338,8 +340,7 @@ class FakeIndex:
         return [usenet.parse_nzb(n) for n in self.nzbs]
 
 
-@unittest.skipUnless(HAVE_MEDIA_TOOLS, "needs ffmpeg, ffprobe, 7z and par2")
-class WorkflowTest(unittest.TestCase):
+class WorkflowBase(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.dir)
@@ -351,14 +352,18 @@ class WorkflowTest(unittest.TestCase):
         os.environ["FAKE_NYUU_LOG"] = str(self.log)
         os.environ.pop("FAKE_NYUU_MODE", None)
         self.store = uploader.Store(self.dir / "home")
+        # Most checks here follow the index-first flow; PublishOnUploadTest covers the default.
         for key, value in {"forum_url": "https://forum.invalid", "usenet_host": "news.invalid", "usenet_port": "563", "usenet_user": SECRET_USER,
-                           "group": "alt.binaries.test", "board": "fiction", "tool_nyuu": str(nyuu)}.items():
+                           "group": "alt.binaries.test", "board": "fiction", "tool_nyuu": str(nyuu), "publish_after": "index"}.items():
             self.store.set_setting(key, value)
         self.vault = uploader.Vault(MemoryKeyring())
         self.vault.set("usenet_password", SECRET_PASS)
         self.vault.set("forum_key", "abook_synthetic")
         self.forum, self.index = FakeForum(), FakeIndex()
         self.app = uploader.Uploader(self.store, self.vault, forum=self.forum, index=self.index)
+
+    def publishes(self):
+        return [c for c in self.forum.calls if c["path"] == "/releases"]
 
     def nyuu_runs(self):
         if not self.log.exists():
@@ -371,9 +376,12 @@ class WorkflowTest(unittest.TestCase):
     def index_original(self, job):
         self.index.nzbs = [Path(self.store.get(job["id"])["data"]["originalNzb"]).read_bytes()]
 
+
+@unittest.skipUnless(HAVE_MEDIA_TOOLS, "needs ffmpeg, ffprobe, 7z and par2")
+class WorkflowTest(WorkflowBase):
     def test_full_job_publishes_once_and_keeps_secrets_out_of_the_database_and_argv(self):
         job = self.prepared(choose=0)
-        self.assertEqual(job["state"], "draft")
+        self.assertEqual((job["state"], job["data"]["publishAfter"]), ("draft", "index"))
         job = self.app.start(job["id"])
         self.assertEqual(job["state"], "waiting_index")
         self.assertEqual(len(self.nyuu_runs()), 1)
@@ -629,6 +637,108 @@ class WorkflowTest(unittest.TestCase):
         with self.assertRaises(uploader.UploaderError):
             uploader.Vault(Chainer([failing, PlaintextKeyring()])).check()
         uploader.Vault(Chainer([failing, MemoryKeyring()])).check()
+
+
+@unittest.skipUnless(HAVE_MEDIA_TOOLS, "needs ffmpeg, ffprobe, 7z and par2")
+class PublishOnUploadTest(WorkflowBase):
+    """The default: publish once the upload is confirmed, then keep checking the index."""
+
+    def setUp(self):
+        super().setUp()
+        self.store.execute("DELETE FROM settings WHERE key = 'publish_after'")
+
+    def release_dir(self, job):
+        return self.store.root / "jobs" / job["id"] / "release"
+
+    def test_publishes_on_upload_with_a_note_then_settles_when_indexed(self):
+        job = self.app.start(self.prepared(choose=0)["id"])
+        self.assertEqual(job["state"], "published", job["reason"])
+        self.assertEqual(self.index.calls, 0)
+        self.assertEqual(self.publishes()[0]["body"]["release"]["notes"], uploader.FRESH_NOTE)
+        self.assertGreater(job["next_check_at"], time.time())
+        self.assertTrue(uploader.index_pending(job))
+        self.assertTrue(self.release_dir(job).exists())
+        self.assertEqual(self.app.due_jobs(), [])
+
+        job = self.app.resume(job["id"], recheck=True)
+        self.assertEqual((job["state"], self.index.calls), ("published", 1))
+        self.assertIsNotNone(job["next_check_at"])
+        self.index_original(job)
+        job = self.app.resume(job["id"], recheck=True)
+        self.assertEqual(job["state"], "published")
+        self.assertEqual((job["data"]["index"], job["next_check_at"]), ("Fake index", None))
+        self.assertFalse(self.release_dir(job).exists())
+        self.assertTrue(Path(job["data"]["originalNzb"]).exists())
+        self.assertEqual(len(self.publishes()), 1)
+
+    def test_index_outage_after_publishing_never_blocks_or_reposts(self):
+        job = self.app.start(self.prepared(choose=0)["id"])
+        for error in (usenet.UsenetError("down"), usenet.RateLimited(900)):
+            self.index.error = error
+            job = self.app.resume(job["id"], recheck=True)
+            self.assertEqual((job["state"], job["data"]["indexStatus"]), ("published", "unavailable"))
+            self.assertGreater(job["next_check_at"], time.time() + 59)
+        self.assertEqual(self.app.run_queue(), [])
+        self.assertEqual(len(self.publishes()), 1)
+
+    def test_alert_after_the_threshold_and_checks_stop_after_the_give_up_time(self):
+        job = self.app.start(self.prepared(choose=0)["id"])
+        self.assertFalse(uploader.index_overdue(job))
+        job["data"]["uploadedAt"] -= (uploader.INDEX_ALERT_HOURS + 1) * 3600
+        job = self.store.save(job, None, job["reason"], job["next_check_at"])
+        self.assertTrue(uploader.index_overdue(job))
+        self.assertIn("Attention", uploader.describe(job))
+        job["data"]["uploadedAt"] -= uploader.INDEX_GIVE_UP_DAYS * 86400
+        job = self.store.save(job, None, job["reason"], job["next_check_at"])
+        job = self.app.resume(job["id"], recheck=True)
+        self.assertEqual((job["state"], job["next_check_at"]), ("published", None))
+        self.assertIn("checks have stopped", uploader.describe(job))
+        self.assertTrue(self.release_dir(job).exists(), "unconfirmed releases keep their files")
+        imported = self.dir / "binsearch.nzb"
+        imported.write_bytes(Path(job["data"]["originalNzb"]).read_bytes())
+        job = self.app.check_nzb(job["id"], imported, from_index=True)
+        self.assertEqual((job["state"], job["data"]["index"]), ("published", "manual"))
+        self.assertFalse(self.release_dir(job).exists())
+
+    def test_queue_publishes_each_book_in_turn_and_moves_past_a_failure(self):
+        first, second = self.prepared(choose=0), self.prepared(choose=0)
+        broken = self.app.prepare("Broken Book", [tone(self.dir / "broken.m4b", 2)], {"author": "Ada Writer"}, choose=0)
+        (self.dir / "broken.m4b").unlink()
+        self.forum.reject_next_publish = (429, "post_throttled")
+        problems = self.app.run_queue(start=True)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("Broken Book", problems[0])
+        jobs = {j["id"]: j for j in self.store.latest()}
+        self.assertEqual(jobs[broken["id"]]["state"], "draft")
+        self.assertEqual((jobs[first["id"]]["state"], jobs[second["id"]]["state"]), ("publishing", "published"))
+        self.assertEqual(len(self.nyuu_runs()), 2)
+        with mock.patch.object(uploader, "now", return_value=time.time() + 301):
+            self.assertEqual(self.app.run_queue(), [])
+        self.assertEqual(self.store.get(first["id"])["state"], "published")
+        keys = [c["headers"]["Idempotency-Key"] for c in self.publishes()]
+        self.assertEqual((len(keys), len(set(keys))), (3, 2), "the throttled post is retried with its own key")
+
+    def test_discard_removes_only_a_job_that_has_not_uploaded(self):
+        job = self.prepared(choose=0)
+        self.app.discard(job["id"])
+        with self.assertRaises(uploader.UploaderError):
+            self.store.get(job["id"])
+        self.assertIsNone(self.vault.get(f"job:{job['id']}:search"))
+        published = self.app.start(self.prepared(choose=0)["id"])
+        with self.assertRaisesRegex(uploader.UploaderError, "not started"):
+            self.app.discard(published["id"])
+
+
+class BookFoldersTest(unittest.TestCase):
+    def test_each_subfolder_with_audio_is_one_book(self):
+        parent = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, parent)
+        for path in ("Book 10/b.mp3", "Book 10/a.mp3", "Book 2/book.m4b", "Book 2/.hidden.mp3", "Notes/readme.txt", "loose.mp3"):
+            (parent / path).parent.mkdir(exist_ok=True)
+            (parent / path).write_bytes(b"")
+        books = media.book_folders(parent)
+        self.assertEqual([(title, [f.name for f in files]) for title, files in books],
+                         [("Book 2", ["book.m4b"]), ("Book 10", ["a.mp3", "b.mp3"])])
 
 
 # Real Nyuu against a loopback NNTP server ----------------------------------

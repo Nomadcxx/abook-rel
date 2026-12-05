@@ -64,6 +64,8 @@ class SimulatedForum:
 
 
 class SimulatedIndex:
+    name = "NZBIndex (simulated)"
+
     def __init__(self, app):
         self.app, self.checks = app, 0
 
@@ -74,7 +76,8 @@ class SimulatedIndex:
         self.checks += 1
         if self.checks < 2:
             return []
-        return [usenet.parse_nzb(Path(self.app.store.get(self.app.last_job)["data"]["originalNzb"]).read_bytes())]
+        job = next(j for j in self.app.store.latest(1000) if self.app.vault.get(f"job:{j['id']}:search") == identifier)
+        return [usenet.parse_nzb(Path(job["data"]["originalNzb"]).read_bytes())]
 
 
 class SimulatedProcess:
@@ -97,7 +100,6 @@ class SimulatedUploader(uploader.Uploader):
         vault.set("usenet_password", "example")
         super().__init__(store, vault)
         self.simulated_forum, self.simulated_index = SimulatedForum(self.options), SimulatedIndex(self)
-        self.last_job = None
 
     def forum(self):
         return self.simulated_forum
@@ -133,7 +135,6 @@ class SimulatedUploader(uploader.Uploader):
 
     def create_job(self, review, fields, discussion=None, board=None):
         job = super().create_job(review, fields, discussion, board)
-        self.last_job = job["id"]
         self.simulated_index.checks = 0
         return job
 
@@ -171,7 +172,18 @@ class SimulatedUploader(uploader.Uploader):
             for f in manifest["files"])
         nzb_path.write_text(f'<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">{segments}</nzb>')
         job = self._uploaded(job, nzb_path)
-        return self.store.save(job, "waiting_index", job["reason"], time.time() + 20)
+        if job["state"] == "waiting_index":  # shorter waits than the real five minutes
+            job = self.store.save(job, "waiting_index", job["reason"], time.time() + 20)
+        return job
+
+    def _not_indexed(self, job, reason, next_check_at, pause=False):
+        return super()._not_indexed(job, reason, next_check_at and min(next_check_at, time.time() + 20), pause)
+
+    def _publish(self, job):
+        job = super()._publish(job)
+        if uploader.index_pending(job) and job["next_check_at"]:
+            job = self.store.save(job, None, job["reason"], time.time() + 20)
+        return job
 
 
 def add_menu(root: tk.Tk, backend: SimulatedUploader) -> None:

@@ -73,6 +73,16 @@ class AudioSet:
         }
 
 
+def book_folders(parent: Path) -> list[tuple[str, list[Path]]]:
+    """Each subfolder of parent that holds audio files is one book, titled by the folder name."""
+    books = []
+    for folder in sorted((p for p in parent.iterdir() if p.is_dir()), key=lambda p: natural_key(p.name)):
+        files = [f for f in folder.iterdir() if f.is_file() and f.suffix.lower() in AUDIO_TYPES and not f.name.startswith(".")]
+        if files:
+            books.append((folder.name, sorted(files, key=lambda f: natural_key(f.name))))
+    return books
+
+
 def human_size(n: int) -> str:
     for unit in ("B", "KiB", "MiB", "GiB"):
         if n < 1024 or unit == "GiB":
