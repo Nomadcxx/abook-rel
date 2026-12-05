@@ -653,18 +653,33 @@ class Uploader:
             request = data["manifest"]["forumRequest"]
             body = {"destination": request["destination"],
                     "release": {**request["release"], "searchString": self._secret(job, "search"), "password": self._secret(job, "password")}}
+        except ConnectionError:
+            return self.store.save(job, "publishing", "The forum is unreachable; the same request will be retried", now() + 300)
+        try:
             response = forum.request("POST", "/releases", body=body, headers={"Idempotency-Key": data["forumKey"]})
         except ConnectionError:
+            data["outcomeUnknown"] = True  # the post may have been made even though no answer came back
             return self.store.save(job, "publishing", "The forum is unreachable; the same request will be retried", now() + 300)
         if response.status in (200, 201):
             data["receipt"] = response.body
+            data.pop("outcomeUnknown", None)
             state = "pending_approval" if response.body.get("moderation") == "pending_approval" else "published"
             return self.store.save(job, state, response.body.get("url"))
+        if response.status >= 500:
+            data["outcomeUnknown"] = True
         if response.status == 429 or response.status >= 500:
             return self.store.save(job, "publishing", "The forum is busy; the same request will be retried", now() + (response.retry_after or 300))
         if response.status == 401:
             return self.store.save(job, "publishing", "The forum key was rejected. Run setup with a current key for the same account, then resume")
         message = (response.body.get("error") or {}).get("message") or f"HTTP {response.status}"
+        code = response.code or ""
+        # After an attempt with no answer, only checks the server makes after its receipt lookup prove nothing was posted.
+        if data.get("outcomeUnknown") and not (code.startswith("destination_") or code == "forum_validation"):
+            if code in ("access_unavailable", "insufficient_scope"):
+                return self.store.save(job, "publishing", f"The forum refused this account for now ({message}). An earlier attempt may "
+                                       "already be published, so the same request will be retried, never a new one", now() + 3600)
+            return self.store.save(job, "error", f"The forum refused the retry ({message}). An earlier attempt may already be published: "
+                                   "check the forum before changing anything")
         data["rejected"] = {"status": response.status, "code": response.code}
         return self.store.save(job, "error", f"The forum did not publish the release: {message}")
 

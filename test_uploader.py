@@ -301,8 +301,9 @@ class FakeForum:
         if path == "/releases":
             key = headers["Idempotency-Key"]
             if self.reject_next_publish:
-                status, self.reject_next_publish = self.reject_next_publish, None
-                return uploader.ForumResponse(status, {"error": {"code": "destination_disabled", "message": "Release publishing is not enabled for this board."}})
+                rejection, self.reject_next_publish = self.reject_next_publish, None
+                status, code = rejection if isinstance(rejection, tuple) else (rejection, "destination_disabled")
+                return uploader.ForumResponse(status, {"error": {"code": code, "message": "Refused."}})
             fresh = key not in self.receipts
             if fresh:
                 self.receipts[key] = {"discussionId": str(100 + len(self.receipts)), "postId": "9", "postNumber": 1,
@@ -526,6 +527,36 @@ class WorkflowTest(unittest.TestCase):
         job = self.app.retarget(job["id"], "horror", None)
         self.assertEqual(job["state"], "published")
         self.assertNotEqual(job["data"]["forumKey"], first_key)
+
+    def test_refusal_after_a_lost_response_never_publishes_twice(self):
+        job = self.app.start(self.prepared(choose=0)["id"])
+        self.index_original(job)
+        self.forum.drop_next_publish = True  # the post commits but the response is lost
+        job = self.app.resume(job["id"], recheck=True)
+        self.assertEqual(job["state"], "publishing")
+        self.forum.reject_next_publish = (403, "access_unavailable")  # e.g. rank dropped meanwhile
+        job = self.app.resume(job["id"])
+        self.assertEqual(job["state"], "publishing")
+        self.assertIsNotNone(job["next_check_at"])
+        with self.assertRaisesRegex(uploader.UploaderError, "rejected"):
+            self.app.retarget(job["id"], "horror", None)
+        job = self.app.resume(job["id"])  # access is back: the same key returns the original receipt
+        self.assertEqual(job["state"], "published")
+        self.assertEqual(len(self.forum.receipts), 1)
+        keys = {c["headers"]["Idempotency-Key"] for c in self.forum.calls if c["path"] == "/releases"}
+        self.assertEqual(len(keys), 1)
+
+    def test_conflict_after_a_lost_response_stops_without_a_new_destination(self):
+        job = self.app.start(self.prepared(choose=0)["id"])
+        self.index_original(job)
+        self.forum.drop_next_publish = True
+        job = self.app.resume(job["id"], recheck=True)
+        self.forum.reject_next_publish = (409, "idempotency_conflict")
+        job = self.app.resume(job["id"])
+        self.assertEqual(job["state"], "error")
+        self.assertNotIn("rejected", job["data"])
+        with self.assertRaisesRegex(uploader.UploaderError, "rejected"):
+            self.app.retarget(job["id"], "horror", None)
 
     def test_a_different_account_cannot_publish_the_job(self):
         job = self.app.start(self.prepared(choose=0)["id"])
