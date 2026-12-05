@@ -743,7 +743,7 @@ def setup(store: Store, vault: Vault) -> None:
     vault.check()
     ask = lambda label, key, default="": input(f"{label} [{store.setting(key, default) or ''}]: ").strip() or store.setting(key, default) or ""
     values = {
-        "forum_url": ask("Forum address", "forum_url", "https://alpha.abook.link"),
+        "forum_url": ask("Forum address", "forum_url", "https://abook.link"),
         "usenet_host": ask("Usenet server", "usenet_host"),
         "usenet_port": ask("Usenet TLS port", "usenet_port", "563"),
         "usenet_user": ask("Usenet username", "usenet_user"),
