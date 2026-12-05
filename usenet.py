@@ -30,7 +30,6 @@ MAX_NZB_BYTES = 8 * 1024 * 1024
 MAX_COLLECTIONS = 5
 MAX_SEARCH_BYTES = 2 * 1024 * 1024
 HTTP_TIMEOUT = 30
-NZB_NS = "{http://www.newzbin.com/DTD/2003/nzb}"
 NZBINDEX_API = "https://api.nzbindex.com/api"
 
 
@@ -58,6 +57,11 @@ class NzbFile:
         return match.group(1) if match else None
 
 
+def _local(tag: str) -> str:
+    """An element name without its namespace: indexes write the newzbin namespace as http or https, or omit it."""
+    return tag.rsplit("}", 1)[-1]
+
+
 def parse_nzb(data: bytes) -> list[NzbFile]:
     """Parse an NZB with bounded size and no DTD or entity expansion."""
     if len(data) > MAX_NZB_BYTES:
@@ -72,12 +76,12 @@ def parse_nzb(data: bytes) -> list[NzbFile]:
         raise UsenetError("The NZB is not valid XML.") from exc
     files = []
     for node in root.iter():
-        if node.tag not in (f"{NZB_NS}file", "file"):
+        if _local(node.tag) != "file":
             continue
-        groups = [g.text.strip() for g in node.iter() if g.tag in (f"{NZB_NS}group", "group") and g.text]
+        groups = [g.text.strip() for g in node.iter() if _local(g.tag) == "group" and g.text]
         segments: dict[int, str] = {}
         for seg in node.iter():
-            if seg.tag not in (f"{NZB_NS}segment", "segment") or not seg.text:
+            if _local(seg.tag) != "segment" or not seg.text:
                 continue
             try:
                 number = int(seg.get("number", "0"))

@@ -180,6 +180,12 @@ class CoverageTest(unittest.TestCase):
         body = nzb_xml(m).replace(b"<nzb ", b'<!DOCTYPE nzb PUBLIC "-//newzBin//DTD NZB 1.1//EN" "http://www.newzbin.com/DTD/nzb/nzb-1.1.dtd">\n<nzb ', 1)
         self.assertTrue(self.check(body, m=m).ready)
 
+    def test_nzb_parser_accepts_binsearch_https_namespace(self):
+        m = manifest()
+        body = nzb_xml(m).replace(b"http://www.newzbin.com/DTD/2003/nzb", b"https://www.newzbin.com/DTD/2003/nzb")
+        self.assertIn(b"https://www.newzbin.com", body)
+        self.assertTrue(self.check(body, m=m).ready)
+
     def test_nzb_parser_refuses_entities_and_size(self):
         with self.assertRaises(usenet.UsenetError):
             usenet.parse_nzb(b'<?xml version="1.0"?><!DOCTYPE nzb [<!ENTITY a "aaaa">]><nzb>&a;</nzb>')
