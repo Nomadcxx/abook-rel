@@ -8,7 +8,7 @@ The code lives at https://github.com/Nomadcxx/abook-rel. So far I've run it on L
 
 ## What you need
 
-- **A forum account that can publish.** That means the Uploader rank (15 approved release threads, or awarded by a moderator or admin) and a publishing grant from a moderator or admin. Then make an API key: the "Making an API key" guide in Help and Information on the forum walks you through it.
+- **A forum account that can publish.** That means the Uploader rank (15 approved release threads, or awarded by a moderator or admin) and a publishing grant from a moderator or admin. Then make an API key: the [Making an API key](https://abook.link/d/112498) guide on the forum walks you through it.
 - **A Usenet provider** that lets you post over TLS.
 - **Python 3.12 or newer.**
 - **Four free tools:** FFprobe (part of FFmpeg), 7-Zip, par2 and [Nyuu 0.4.2](https://github.com/animetosho/Nyuu/releases/tag/v0.4.2).
