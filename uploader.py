@@ -55,6 +55,8 @@ DONE_STATES = ("published", "pending_approval")
 # States whose next_check_at schedules work the runner does on its own.
 CHECK_STATES = ("waiting_index", "publishing", *DONE_STATES)
 SECRET_SETTINGS = ("forum_key", "usenet_password", "nzbindex_key")
+# 7-Zip's banner: "7-Zip 24.09" (Windows), "7-Zip (a) 24.09" (7za), "7-Zip (z) 22.01" (Debian's 7zz), "7-Zip [64] 16.02" (p7zip).
+SEVEN_ZIP_BANNER = r"7-Zip (?:[(\[][^)\]]*[)\]] )?(\d+\.\d+)"
 
 
 class UploaderError(Exception):
@@ -327,7 +329,7 @@ class Uploader:
     def check_tools(self) -> dict[str, str | None]:
         return {
             "ffprobe": media.tool_version([self.tool("ffprobe"), "-version"], r"ffprobe version (\S+)"),
-            "7z": media.tool_version([self.tool("7z")], r"7-Zip (?:\(a\) )?(\d+\.\d+)"),
+            "7z": media.tool_version([self.tool("7z")], SEVEN_ZIP_BANNER),
             "par2": media.tool_version([self.tool("par2"), "--version"], r"version (\S+)"),
             "nyuu": media.tool_version([self.tool("nyuu"), "--help"], r"Nyuu v(\S+)"),
         }

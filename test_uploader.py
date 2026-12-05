@@ -10,6 +10,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import socketserver
 import subprocess
@@ -727,6 +728,15 @@ class PublishOnUploadTest(WorkflowBase):
         published = self.app.start(self.prepared(choose=0)["id"])
         with self.assertRaisesRegex(uploader.UploaderError, "not started"):
             self.app.discard(published["id"])
+
+
+class ToolVersionTest(unittest.TestCase):
+    def test_seven_zip_banners_of_every_common_build(self):
+        banners = {"7-Zip 24.09 (x64) : Copyright (c) 1999-2024 Igor Pavlov": "24.09", "7-Zip (a) 24.09 (x64) : Copyright": "24.09",
+                   "7-Zip (z) 22.01 (x64) : Copyright (c) 1999-2022 Igor Pavlov": "22.01", "7-Zip [64] 16.02 : Copyright (c) 1999-2016": "16.02"}
+        for banner, version in banners.items():
+            with self.subTest(banner=banner):
+                self.assertEqual(re.search(uploader.SEVEN_ZIP_BANNER, banner).group(1), version)
 
 
 class BookFoldersTest(unittest.TestCase):
