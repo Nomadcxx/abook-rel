@@ -704,6 +704,7 @@ class NyuuFixtureTest(unittest.TestCase):
         usenet.write_private(work / "c.json", json.dumps(config))
         proc = usenet.NyuuProcess(NYUU, work / "c.json", [work / f["name"] for f in files], [SECRET_PASS], work)
         self.assertEqual(proc.wait(120), 0, "\n".join(proc.lines))
+        self.assertTrue(any("Finished uploading" in line for line in proc.lines), "Nyuu reports progress through the pipe")
         expected = usenet.expected_message_ids(files, "pfx123")
         self.assertEqual(set(server.articles), {m for parts in expected.values() for m in parts.values()})
         nzb = usenet.parse_nzb((work / "out.nzb").read_bytes())

@@ -197,6 +197,8 @@ def _get(url: str, limit: int) -> bytes:
 class NzbIndex:
     """Client for the documented NZBIndex API. The key travels as the `key` query parameter."""
 
+    name = "NZBIndex"
+
     def __init__(self, key: str, base: str = NZBINDEX_API, fetch=_get):
         self.key, self.base, self.fetch = key, base.rstrip("/"), fetch
 
@@ -259,8 +261,9 @@ def nyuu_config(server: Server, *, group: str, identifier: str, msgid_prefix: st
         "check-post-tries": 2,
         "out": str(nzb_path),
         "overwrite": True,
-        "progress": "stderrx",
-        "log-level": 2,
+        # Plain log lines: the stderr indicators draw for a terminal and print nothing into a pipe.
+        "progress": "log:10s",
+        "log-level": 3,
     }
 
 
