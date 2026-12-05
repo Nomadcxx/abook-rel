@@ -1,6 +1,6 @@
 """Headless uploader checks with generated audio and loopback or injected transports.
 
-Run: python3 -m unittest discover -s tools/release-uploader -p 'test_*.py'
+Run from this folder: python3 -m unittest discover -p 'test_*.py'
 Set ABOOK_NYUU to a Nyuu 0.4.2 executable to include the local NNTP fixture check.
 """
 

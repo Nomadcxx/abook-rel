@@ -68,9 +68,11 @@ Stopping an upload ends the local Nyuu process. Articles the server already acce
 
 ## Tests
 
+From this folder:
+
 ```sh
-python3 -m unittest discover -s tools/release-uploader -p 'test_*.py'
-ABOOK_NYUU=/path/to/nyuu python3 -m unittest discover -s tools/release-uploader -p 'test_*.py'
+python3 -m unittest discover -p 'test_*.py'
+ABOOK_NYUU=/path/to/nyuu python3 -m unittest discover -p 'test_*.py'
 ```
 
 The second form also posts generated files with the real Nyuu binary to a loopback NNTP server and checks the deterministic Message-ID mapping.
