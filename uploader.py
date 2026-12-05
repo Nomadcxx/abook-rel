@@ -39,6 +39,9 @@ import usenet
 
 APP = "abook-uploader"
 NYUU_VERSION = "0.4.2"
+FORUM_URL = "https://abook.link"
+KEY_PREFIX = "abook_"  # DeveloperAccess::TOKEN_PREFIX on the forum
+KEY_HELP = "Create one on the forum under your avatar > Settings > Security > API keys, as a full key rather than read-only."
 INDEX_GIVE_UP_DAYS = 14
 STATES = ("draft", "prepared", "uploading", "upload_uncertain", "waiting_index", "ready", "publishing",
           "published", "pending_approval", "paused", "error")
@@ -321,7 +324,9 @@ class Uploader:
         probe.unlink()
         caps = self.forum().ok(self.forum().request("GET", "/capabilities"), "Checking the forum account")
         if "releases:publish" not in caps.get("scopes", []):
-            raise UploaderError("This forum key cannot publish releases.")
+            raise UploaderError("This forum key cannot publish releases yet. Publishing needs the Uploader rank and a publishing grant "
+                                "from staff; the API keys section of your Security page on the forum says which is missing. "
+                                "A full key starts publishing once both are in place; a read-only key never does.")
         board = self.store.setting("board")
         if board not in [b["slug"] for b in caps.get("boards", [])]:
             raise UploaderError("The configured forum board is not open to this account for publishing.")
@@ -332,6 +337,8 @@ class Uploader:
     def configure(self, values: dict[str, str], secrets: dict[str, str]) -> None:
         """Save settings and, when given, secrets. Blank secrets keep the stored value."""
         self.vault.check()
+        if secrets.get("forum_key") and not secrets["forum_key"].startswith(KEY_PREFIX):
+            raise UploaderError(f"That is not a developer key; those start with {KEY_PREFIX}. {KEY_HELP}")
         for key, value in values.items():
             self.store.set_setting(key, value)
         for key, value in secrets.items():
@@ -743,7 +750,7 @@ def setup(store: Store, vault: Vault) -> None:
     vault.check()
     ask = lambda label, key, default="": input(f"{label} [{store.setting(key, default) or ''}]: ").strip() or store.setting(key, default) or ""
     values = {
-        "forum_url": ask("Forum address", "forum_url", "https://abook.link"),
+        "forum_url": ask("Forum address", "forum_url", FORUM_URL),
         "usenet_host": ask("Usenet server", "usenet_host"),
         "usenet_port": ask("Usenet TLS port", "usenet_port", "563"),
         "usenet_user": ask("Usenet username", "usenet_user"),

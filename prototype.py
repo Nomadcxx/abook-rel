@@ -54,7 +54,7 @@ class SimulatedForum:
                 return uploader.ForumResponse(403, {"error": {"code": "destination_disabled", "message": "Release publishing is not enabled for this board."}})
             key = headers["Idempotency-Key"]
             fresh = key not in self.receipts
-            self.receipts.setdefault(key, {"discussionId": "123456", "postId": "654321", "postNumber": 1, "url": "https://alpha.abook.link/d/123456",
+            self.receipts.setdefault(key, {"discussionId": "123456", "postId": "654321", "postNumber": 1, "url": "https://abook.link/d/123456",
                                            "moderation": "pending_approval" if self.options["moderation"] else "published"})
             return uploader.ForumResponse(201 if fresh else 200, self.receipts[key])
         return uploader.ForumResponse(404, {})
@@ -90,7 +90,7 @@ class SimulatedUploader(uploader.Uploader):
     def __init__(self):
         self.options = {"uncertain": False, "outage": False, "reject": False, "moderation": False}
         store = uploader.Store(Path(tempfile.mkdtemp(prefix="abook-prototype-")))
-        for key, value in {"forum_url": "https://alpha.abook.link", "usenet_host": "news.example.invalid", "usenet_port": "563",
+        for key, value in {"forum_url": "https://abook.link", "usenet_host": "news.example.invalid", "usenet_port": "563",
                            "usenet_user": "example", "group": "alt.binaries.audiobooks", "board": "fantasy"}.items():
             store.set_setting(key, value)
         vault = uploader.Vault(MemoryKeyring())

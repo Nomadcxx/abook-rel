@@ -292,13 +292,14 @@ class FakeForum:
         self.duplicates = []
         self.suggestions = [{"title": "Synthetic Book", "author": "Ada Writer", "narrator": "Sam Reader", "year": "2020", "source": "test"}]
         self.moderation = "published"
+        self.scopes = ["catalogue:read", "releases:publish"]
 
     def request(self, method, path, *, query=None, body=None, headers=None):
         self.calls.append({"method": method, "path": path, "query": query, "body": json.loads(json.dumps(body)) if body else None, "headers": headers or {}})
         if self.key_status != 200:
             return uploader.ForumResponse(self.key_status, {"error": {"code": "invalid_key", "message": "bad key"}})
         if path == "/capabilities":
-            return uploader.ForumResponse(200, {"accountId": self.account, "scopes": ["catalogue:read", "releases:publish"],
+            return uploader.ForumResponse(200, {"accountId": self.account, "scopes": self.scopes,
                                                 "boards": [{"slug": "fiction", "name": "Fiction"}, {"slug": "horror", "name": "Horror"}]})
         if path == "/metadata/search":
             return uploader.ForumResponse(200, {"suggestions": self.suggestions, "duplicates": self.duplicates})
@@ -517,6 +518,22 @@ class WorkflowTest(unittest.TestCase):
         os.environ["FAKE_NYUU_MODE"] = "ok"
         self.assertEqual(self.app.resume(job["id"])["state"], "upload_uncertain")
         self.assertEqual(len(self.nyuu_runs()), 1)
+
+    def test_setup_refuses_a_key_that_is_not_a_developer_key(self):
+        with self.assertRaises(uploader.UploaderError) as caught:
+            self.app.configure({"group": "alt.binaries.other"}, {"forum_key": "x" * 40})  # shaped like a Flarum or invite key
+        self.assertIn("abook_", str(caught.exception))
+        self.assertIn("API keys", str(caught.exception))
+        self.assertEqual(self.vault.get("forum_key"), "abook_synthetic")
+        self.assertEqual(self.store.setting("group"), "alt.binaries.test")
+
+    def test_setup_explains_a_key_that_cannot_publish(self):
+        self.forum.scopes = ["catalogue:read"]
+        with mock.patch.object(uploader.usenet, "check_nntp", return_value="200 news.invalid ready"):
+            with self.assertRaises(uploader.UploaderError) as caught:
+                self.app.test_setup()
+        self.assertIn("publishing grant", str(caught.exception))
+        self.assertIn("Uploader", str(caught.exception))
 
     def test_rotated_key_and_rejected_publish(self):
         job = self.app.start(self.prepared(choose=0)["id"])

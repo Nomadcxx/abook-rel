@@ -3,7 +3,7 @@
 
 The window drives the same Uploader as the headless CLI on one worker thread.
 Results come back through a queue serviced with Tk's after(), so file, network
-and process work never blocks the interface.
+and process work never blocks the interface. theme.py gives it the forum's look.
 
     python3 desktop.py              the real app
     python3 desktop.py --prototype  the same screens against simulated job states
@@ -25,14 +25,16 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 import media
+import theme
 import uploader
 import usenet
+from theme import C
 
 STEPS = [
     ("Prepare files", {"draft", "prepared"}),
     ("Upload to Usenet", {"uploading", "upload_uncertain"}),
     ("Wait for the index", {"waiting_index", "paused", "ready"}),
-    ("Publish on the forum", {"publishing", "published", "pending_approval"}),
+    ("Publish on the forum", {"publishing", "published", "pending_approval", "error"}),
 ]
 DONE_STATES = {"published", "pending_approval"}
 ATTENTION = {"upload_uncertain", "paused", "error"}
@@ -59,13 +61,24 @@ BUSY_TEXT = {
 # Job reasons the uploader records for its log that only restate STATE_TEXT.
 ROUTINE_REASONS = {"awaiting confirmation", "release files built and verified", "posting to Usenet", "sending the forum post",
                    "uploaded; waiting for the index", "manual recheck", "retrying with a new destination"}
-SETUP_FIELDS = [
-    ("forum_url", "Forum address", False), ("forum_key", "Forum API key", True),
-    ("usenet_host", "Usenet server", False), ("usenet_port", "TLS port", False), ("usenet_user", "Usenet username", False),
-    ("usenet_password", "Usenet password", True), ("usenet_connections", "Connections", False),
-    ("group", "Newsgroup", False), ("nzbindex_key", "NZBIndex API key (optional)", True),
-    ("tool_ffprobe", "FFprobe", False), ("tool_7z", "7-Zip", False), ("tool_par2", "par2", False), ("tool_nyuu", "Nyuu", False),
+# Two columns of (section, note, fields); a field is (setting, label, secret). "board" is the board picker.
+SETUP_COLUMNS = [
+    [("Forum", "Get a key on the forum: your avatar → Settings → Security → API keys. Create a full key, not a read-only "
+               "one; it starts with abook_. Publishing also needs the Uploader rank, earned with approved releases or awarded by "
+               "staff, plus a publishing grant, and that page says which your account still lacks. Moderators and admins give "
+               "both under “Staff: members’ API access”; only an admin can change a staff account.",
+      [("forum_url", "Forum address", False), ("forum_key", "API key", True), ("board", "Board", False)]),
+     ("Tools", "Leave blank to use the program on your PATH.",
+      [("tool_ffprobe", "FFprobe", False), ("tool_7z", "7-Zip", False), ("tool_par2", "par2", False), ("tool_nyuu", "Nyuu", False)])],
+    [("Usenet server", "", [("usenet_host", "Server", False), ("usenet_port", "TLS port", False), ("usenet_user", "Username", False),
+                            ("usenet_password", "Password", True), ("usenet_connections", "Connections", False),
+                            ("group", "Newsgroup", False)]),
+     ("Index", "Optional. Without a key, confirm each upload with an NZB from an index search.",
+      [("nzbindex_key", "NZBIndex API key", True)])],
 ]
+# Three label and field pairs per row.
+SETUP_DEFAULTS = {"forum_url": uploader.FORUM_URL, "usenet_port": "563"}
+REVIEW_FIELDS = (("author", "Author"), ("narrator", "Narrator"), ("year", "Year"), ("series", "Series"), ("seriesNumber", "Number in series"))
 
 
 def duration_text(seconds: float) -> str:
@@ -112,37 +125,34 @@ class Worker:
 
 class App(ttk.Frame):
     def __init__(self, root: tk.Tk, app: uploader.Uploader):
-        super().__init__(root, padding=12)
+        self.theme = t = theme.Theme(root)
+        super().__init__(root)
         self.root, self.app = root, app
         self.worker = Worker(root)
         self.review_data: dict | None = None
         self.job_id: str | None = None
         self.status_key: tuple | None = None
+        self.actions_key: tuple | None = None
         root.title("abook release uploader")
-        root.minsize(720, 520)
+        root.geometry(f"{t.px(1000)}x{t.px(800)}")
+        root.minsize(t.px(900), t.px(760))
         root.columnconfigure(0, weight=1)
         root.rowconfigure(0, weight=1)
         self.grid(sticky="nsew")
         self.columnconfigure(0, weight=1)
-        self.rowconfigure(1, weight=1)
+        self.rowconfigure(2, weight=1)
 
-        nav = ttk.Frame(self)
-        nav.grid(row=0, column=0, sticky="ew", pady=(0, 8))
-        self.nav = {}
-        for name in ("Setup", "New release", "Review", "Job"):
-            button = ttk.Button(nav, text=name, command=lambda n=name: self.show(n))
-            button.pack(side="left", padx=(0, 4))
-            self.nav[name] = button
-        self.body = ttk.Frame(self)
-        self.body.grid(row=1, column=0, sticky="nsew")
+        self.build_header()
+        self.body = ttk.Frame(self, padding=(t.px(28), t.px(18)))
+        self.body.grid(row=2, column=0, sticky="nsew")
         self.body.columnconfigure(0, weight=1)
         self.body.rowconfigure(0, weight=1)
-
-        status = ttk.Frame(self)
-        status.grid(row=2, column=0, sticky="ew", pady=(8, 0))
-        self.status_mark = ttk.Label(status, width=2, anchor="center")
+        t.rule(self).grid(row=3, column=0, sticky="ew")
+        status = ttk.Frame(self, style="Masthead.TFrame", padding=(t.px(20), t.px(8)))
+        status.grid(row=4, column=0, sticky="ew")
+        self.status_mark = ttk.Label(status, style="Mark.TLabel", width=2, anchor="center")
         self.status_mark.pack(side="left")
-        self.status = ttk.Label(status, text="", anchor="w")
+        self.status = ttk.Label(status, text="", style="Status.TLabel", anchor="w")
         self.status.pack(side="left", fill="x", expand=True)
 
         self.screens = {"Setup": self.build_setup(), "New release": self.build_new(), "Review": self.build_review(), "Job": self.build_job()}
@@ -152,9 +162,65 @@ class App(ttk.Frame):
 
     # helpers
 
+    def build_header(self):
+        t = self.theme
+        header = ttk.Frame(self, style="Masthead.TFrame", padding=(t.px(20), t.px(12)))
+        header.grid(row=0, column=0, sticky="ew")
+        brand = ttk.Frame(header, style="Masthead.TFrame")
+        brand.pack(side="left")
+        if t.logo:
+            ttk.Label(brand, image=t.logo, style="Brand.TLabel").grid(row=0, column=0, rowspan=2, padx=(0, t.px(12)))
+        # Drawn as canvas text so the amber dot sits tight between the words, as on the forum.
+        font = t.fonts["wordmark"]
+        wordmark = tk.Canvas(brand, background=C["masthead"], highlightthickness=0, borderwidth=0,
+                             width=font.measure("abook.link"), height=font.metrics("linespace"))
+        x = 0
+        for text, colour in (("abook", C["ink"]), (".", C["signal"]), ("link", C["ink"])):
+            wordmark.create_text(x, 0, text=text, fill=colour, font=font, anchor="nw")
+            x += font.measure(text)
+        wordmark.grid(row=0, column=1, sticky="sw")
+        ttk.Label(brand, text="RELEASE UPLOADER", style="Tagline.TLabel").grid(row=1, column=1, sticky="nw", pady=(t.px(2), 0))
+        nav = ttk.Frame(header, style="Masthead.TFrame")
+        nav.pack(side="right")
+        self.nav = {}
+        for name in ("Setup", "New release", "Review", "Job"):
+            button = ttk.Button(nav, text=name, style="Nav.TButton", command=lambda n=name: self.show(n))
+            button.pack(side="left", padx=(t.px(2), 0))
+            self.nav[name] = button
+        t.rule(self).grid(row=1, column=0, sticky="ew")
+
+    def heading(self, frame, title: str, note: str = "", span: int = 2) -> ttk.Label:
+        """Screen title and the muted line under it, in rows 0 and 1."""
+        t = self.theme
+        ttk.Label(frame, text=title, style="Title.TLabel").grid(row=0, column=0, columnspan=span, sticky="w")
+        label = ttk.Label(frame, text=note, style="Muted.TLabel", wraplength=t.px(860), justify="left")
+        label.grid(row=1, column=0, columnspan=span, sticky="w", pady=(t.px(2), t.px(12)))
+        return label
+
+    def section(self, parent, row: int, text: str, span: int = 2, top: int = 12) -> None:
+        """The forum's ruled section head: a short rule, the title, then a rule to the edge."""
+        t = self.theme
+        head = ttk.Frame(parent)
+        head.grid(row=row, column=0, columnspan=span, sticky="ew", pady=(t.px(top), t.px(6)))
+        head.columnconfigure(2, weight=1)
+        t.rule(head, width=t.px(14)).grid(row=0, column=0)
+        ttk.Label(head, text=text, style="Head.TLabel").grid(row=0, column=1, padx=t.px(8))
+        t.rule(head).grid(row=0, column=2, sticky="ew")
+
+    def panel(self, parent) -> tuple[tk.Frame, ttk.Label]:
+        """A notice box with a coloured left bar, as on the forum."""
+        t = self.theme
+        box = tk.Frame(parent, background=C["paper2"], highlightthickness=1, highlightbackground=C["rule"], highlightcolor=C["rule"])
+        bar = tk.Frame(box, width=t.px(3), background=C["signal"])
+        bar.pack(side="left", fill="y")
+        label = ttk.Label(box, text="", style="Panel.TLabel", wraplength=t.px(820), justify="left", padding=(t.px(14), t.px(10)))
+        label.pack(side="left", fill="x", expand=True)
+        box.bar = bar
+        return box, label
+
     def say(self, text: str, kind: str = "info") -> None:
         """Status line text, with a mark and colour that repeat the meaning of the text."""
-        mark, colour = {"info": ("•", ""), "ok": ("✓", "#1a7f37"), "busy": ("…", ""), "error": ("!", "#b42318")}[kind]
+        mark, colour = {"info": ("•", C["muted"]), "ok": ("✓", C["good"]), "busy": ("…", C["signal"]), "error": ("!", C["error"])}[kind]
         self.status_mark.configure(text=mark, foreground=colour)
         self.status.configure(text=text)
 
@@ -163,6 +229,8 @@ class App(ttk.Frame):
             else "Something went wrong. Details were not shown because they may include private values."
         self.say(message, "error")
         if focus is not None:
+            if isinstance(focus, ttk.Entry):  # includes Combobox; labelled() clears it on the next edit
+                focus.state(["invalid"])
             focus.focus_set()
 
     def show(self, name: str) -> None:
@@ -170,15 +238,15 @@ class App(ttk.Frame):
             frame.grid_remove()
         self.screens[name].grid(row=0, column=0, sticky="nsew")
         for key, button in self.nav.items():
-            button.state(["pressed"] if key == name else ["!pressed"])
+            button.state(["selected"] if key == name else ["!selected"])
         self.current = name
         if name == "Job":
-            self.status_key = None
+            self.status_key = self.actions_key = None
             self.refresh_job()
 
     def on_return(self, _event):
         action = {"New release": self.read_files, "Review": self.confirm}.get(self.current)
-        if action and not isinstance(self.root.focus_get(), tk.Listbox):
+        if action and not isinstance(self.root.focus_get(), (ttk.Treeview, tk.Text)):
             action()
 
     def start_screen(self) -> None:
@@ -195,29 +263,53 @@ class App(ttk.Frame):
             self.show("New release")
             self.say("Enter a title and choose the audio files.")
 
-    def labelled(self, parent, row, text, widget):
-        ttk.Label(parent, text=text).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=2)
-        widget.grid(row=row, column=1, sticky="ew", pady=2)
+    def labelled(self, parent, row, text, widget, column=0):
+        t = self.theme
+        ttk.Label(parent, text=text).grid(row=row, column=column, sticky="w", padx=(t.px(24) if column else 0, t.px(12)), pady=t.px(3))
+        widget.grid(row=row, column=column + 1, sticky="ew", pady=t.px(3))
+        if isinstance(widget, ttk.Entry):
+            for sequence in ("<Key>", "<<ComboboxSelected>>"):
+                widget.bind(sequence, lambda e: e.widget.state(["!invalid"]), add="+")
         return widget
 
     # Setup
 
     def build_setup(self):
+        t = self.theme
         frame = ttk.Frame(self.body)
-        frame.columnconfigure(1, weight=1)
-        self.setup_vars = {}
-        self.setup_entries = {}
-        for row, (key, label, secret) in enumerate(SETUP_FIELDS):
-            var = tk.StringVar(value="" if secret else (self.app.store.setting(key) or ""))
-            entry = ttk.Entry(frame, textvariable=var, show="•" if secret else "")
-            self.labelled(frame, row, label + (" (leave blank to keep)" if secret else ""), entry)
-            self.setup_vars[key], self.setup_entries[key] = var, entry
-        row = len(SETUP_FIELDS)
-        self.board_var = tk.StringVar(value=self.app.store.setting("board") or "")
-        self.board_box = self.labelled(frame, row, "Forum board", ttk.Combobox(frame, textvariable=self.board_var, state="readonly"))
-        self.setup_result = ttk.Label(frame, text="", wraplength=640, justify="left")
-        self.setup_result.grid(row=row + 1, column=0, columnspan=2, sticky="w", pady=8)
-        ttk.Button(frame, text="Test and save", command=self.save_setup).grid(row=row + 2, column=1, sticky="e")
+        frame.columnconfigure(0, weight=1, uniform="setup")
+        frame.columnconfigure(2, weight=1, uniform="setup")
+        frame.columnconfigure(1, minsize=t.px(36))
+        self.heading(frame, "Setup", "Connect your forum account and Usenet server. Keys and passwords stay in your system keyring "
+                                     "and are never shown again; leave one blank to keep the saved value.", span=3)
+        self.setup_vars, self.setup_entries = {}, {}
+        for column, sections in zip((0, 2), SETUP_COLUMNS):
+            box = ttk.Frame(frame)
+            box.grid(row=2, column=column, sticky="new")
+            box.columnconfigure(1, weight=1)
+            row = 0
+            for title, note, fields in sections:
+                self.section(box, row, title, top=0 if row == 0 else 16)
+                row += 1
+                if note:
+                    ttk.Label(box, text=note, style="Muted.TLabel", wraplength=t.px(380), justify="left").grid(
+                        row=row, column=0, columnspan=2, sticky="w", pady=(0, t.px(4)))
+                    row += 1
+                for key, label, secret in fields:
+                    if key == "board":
+                        self.board_var = tk.StringVar(value=self.app.store.setting("board") or "")
+                        self.board_box = self.labelled(box, row, label, ttk.Combobox(box, textvariable=self.board_var, state="readonly"))
+                    else:
+                        var = tk.StringVar(value="" if secret else (self.app.store.setting(key, SETUP_DEFAULTS.get(key, "")) or ""))
+                        self.setup_entries[key] = self.labelled(box, row, label, ttk.Entry(box, textvariable=var, show="•" if secret else ""))
+                        self.setup_vars[key] = var
+                    row += 1
+        footer = ttk.Frame(frame)
+        footer.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(t.px(22), 0))
+        footer.columnconfigure(0, weight=1)
+        self.setup_result = ttk.Label(footer, text="", style="Muted.TLabel", wraplength=t.px(640), justify="left")
+        self.setup_result.grid(row=0, column=0, sticky="w")
+        ttk.Button(footer, text="Test and save", style="Primary.TButton", command=self.save_setup).grid(row=0, column=1, sticky="e")
         return frame
 
     def save_setup(self):
@@ -261,85 +353,117 @@ class App(ttk.Frame):
     # New release
 
     def build_new(self):
+        t = self.theme
         frame = ttk.Frame(self.body)
         frame.columnconfigure(1, weight=1)
-        frame.rowconfigure(1, weight=1)
+        frame.rowconfigure(3, weight=1)
+        self.heading(frame, "New release", "Enter the book title and choose its audio: one M4B, or every MP3 track of one book.")
         self.title_var = tk.StringVar()
-        self.title_entry = self.labelled(frame, 0, "Book title", ttk.Entry(frame, textvariable=self.title_var))
-        ttk.Label(frame, text="Audio files").grid(row=1, column=0, sticky="nw", pady=2)
+        self.title_entry = self.labelled(frame, 2, "Book title", ttk.Entry(frame, textvariable=self.title_var))
+        ttk.Label(frame, text="Audio files").grid(row=3, column=0, sticky="nw", padx=(0, t.px(12)), pady=(t.px(14), 0))
         box = ttk.Frame(frame)
-        box.grid(row=1, column=1, sticky="nsew")
+        box.grid(row=3, column=1, sticky="nsew", pady=(t.px(10), 0))
         box.columnconfigure(0, weight=1)
         box.rowconfigure(0, weight=1)
-        self.files = tk.Listbox(box, selectmode="extended", height=8)
+        # One row per file, keyed by its full path: the name, then the folder it is in.
+        self.files = ttk.Treeview(box, columns=("folder",), selectmode="extended", height=8)
+        self.files.heading("#0", text="File", anchor="w")
+        self.files.heading("folder", text="Folder", anchor="w")
+        self.files.column("#0", width=t.px(280), stretch=False)
+        self.files.column("folder", width=t.px(320))
         self.files.grid(row=0, column=0, sticky="nsew")
-        scroll = ttk.Scrollbar(box, command=self.files.yview)
-        scroll.grid(row=0, column=1, sticky="ns")
-        self.files.configure(yscrollcommand=scroll.set)
+        self.scrolled(box, self.files)
         buttons = ttk.Frame(frame)
-        buttons.grid(row=2, column=1, sticky="ew", pady=6)
+        buttons.grid(row=4, column=1, sticky="ew", pady=(t.px(12), 0))
         ttk.Button(buttons, text="Add files…", command=self.add_files).pack(side="left")
-        ttk.Button(buttons, text="Remove selected", command=lambda: [self.files.delete(i) for i in reversed(self.files.curselection())]).pack(side="left", padx=4)
-        ttk.Button(buttons, text="Clear", command=lambda: self.files.delete(0, "end")).pack(side="left")
-        ttk.Button(buttons, text="Continue", command=self.read_files).pack(side="right")
-        ttk.Label(frame, text="Choose one M4B, or all MP3 tracks of one book.").grid(row=3, column=1, sticky="w")
+        ttk.Button(buttons, text="Remove selected", command=lambda: self.files.delete(*self.files.selection())).pack(side="left", padx=t.px(8))
+        ttk.Button(buttons, text="Clear", command=lambda: self.files.delete(*self.files.get_children())).pack(side="left")
+        ttk.Button(buttons, text="Continue", style="Primary.TButton", command=self.read_files).pack(side="right")
         return frame
 
     def add_files(self):
         for name in filedialog.askopenfilenames(title="Choose audio files", filetypes=[("Audiobook", "*.m4b *.m4a *.mp3"), ("All files", "*")]):
-            if name not in self.files.get(0, "end"):
-                self.files.insert("end", name)
+            self.add_file(name)
+
+    def add_file(self, name: str) -> None:
+        if not self.files.exists(name):
+            path = Path(name)
+            self.files.insert("", "end", iid=name, text=path.name, values=(str(path.parent),))
+
+    def scrolled(self, parent, view) -> None:
+        """A vertical scrollbar beside view in parent's grid, shown only while the content overflows."""
+        scroll = ttk.Scrollbar(parent, command=view.yview)
+
+        def update(first, last):
+            scroll.set(first, last)
+            if float(first) <= 0 and float(last) >= 1:
+                scroll.grid_remove()
+            else:
+                scroll.grid(row=0, column=1, sticky="ns", padx=(self.theme.px(4), 0))
+
+        view.configure(yscrollcommand=update)
 
     def read_files(self):
         title = self.title_var.get().strip()
         if not title:
             self.fail(uploader.UploaderError("Enter the book title."), self.title_entry)
             return
-        if not self.files.size():
+        if not self.files.get_children():
             self.fail(uploader.UploaderError("Add the audio files."), self.files)
             return
         self.say("Reading the files and looking up the book…", "busy")
-        self.worker.run(self.app.review, title, [Path(f) for f in self.files.get(0, "end")], done=self.review_done, failed=self.fail)
+        self.worker.run(self.app.review, title, [Path(f) for f in self.files.get_children()], done=self.review_done, failed=self.fail)
 
     # Review
 
     def build_review(self):
+        t = self.theme
         frame = ttk.Frame(self.body)
-        frame.columnconfigure(1, weight=1)
-        frame.rowconfigure(1, weight=1)
-        self.summary = ttk.Label(frame, text="")
-        self.summary.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
-        self.editions = ttk.Treeview(frame, columns=("author", "narrator", "year", "source"), height=4, selectmode="browse")
-        for column, text, width in (("#0", "Edition", 240), ("author", "Author", 140), ("narrator", "Narrator", 140), ("year", "Year", 60), ("source", "Source", 90)):
-            self.editions.heading(column, text=text)
-            self.editions.column(column, width=width, stretch=column == "#0")
-        self.editions.grid(row=1, column=0, columnspan=2, sticky="nsew")
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(3, weight=1)
+        self.summary = self.heading(frame, "Review the release", span=1)
+        self.section(frame, 2, "Matching editions", span=1, top=0)
+        self.editions = ttk.Treeview(frame, columns=("author", "narrator", "year", "source"), height=3, selectmode="browse")
+        for column, text, width in (("#0", "Edition", 260), ("author", "Author", 150), ("narrator", "Narrator", 150), ("year", "Year", 64), ("source", "Source", 110)):
+            self.editions.heading(column, text=text, anchor="w")
+            self.editions.column(column, width=t.px(width), stretch=column == "#0")
+        self.editions.grid(row=3, column=0, sticky="nsew")
         self.editions.bind("<<TreeviewSelect>>", lambda _e: self.apply_edition())
+        self.section(frame, 4, "Book details", span=1)
         form = ttk.Frame(frame)
-        form.grid(row=2, column=0, columnspan=2, sticky="ew", pady=6)
-        form.columnconfigure(1, weight=1)
-        self.field_vars = {}
-        self.field_entries = {}
-        for row, (key, label) in enumerate((("author", "Author"), ("narrator", "Narrator"), ("series", "Series"), ("seriesNumber", "Number in series"), ("year", "Year"))):
+        form.grid(row=5, column=0, sticky="ew")
+        for column in (1, 3, 5):
+            form.columnconfigure(column, weight=1)
+        self.field_vars, self.field_entries = {}, {}
+        for i, (key, label) in enumerate(REVIEW_FIELDS):
             var = tk.StringVar()
-            self.field_entries[key] = self.labelled(form, row, label, ttk.Entry(form, textvariable=var))
+            self.field_entries[key] = self.labelled(form, i // 3, label, ttk.Entry(form, textvariable=var, width=12), column=(i % 3) * 2)
             self.field_vars[key] = var
+        ttk.Label(form, text="Description").grid(row=2, column=0, sticky="nw", padx=(0, t.px(12)), pady=(t.px(9), t.px(3)))
+        self.description = tk.Text(form, height=3, wrap="word", undo=True)
+        t.text(self.description, field=True)
+        self.description.grid(row=2, column=1, columnspan=5, sticky="ew", pady=t.px(3))
+        # Tab moves on as in the other fields; Return adds a line here instead of publishing (see on_return).
+        self.description.bind("<Tab>", lambda e: (e.widget.tk_focusNext().focus_set(), "break")[1])
+        self.section(frame, 6, "Where to post", span=1)
         self.target_var = tk.StringVar(value="thread")
         target = ttk.Frame(frame)
-        target.grid(row=3, column=0, columnspan=2, sticky="ew")
+        target.grid(row=7, column=0, sticky="ew")
         ttk.Radiobutton(target, text="Start a new release thread", variable=self.target_var, value="thread", command=self.update_preview).pack(anchor="w")
-        self.reply_button = ttk.Radiobutton(target, text="Add a reply to an existing release:", variable=self.target_var, value="reply", command=self.update_preview)
-        self.reply_button.pack(anchor="w")
+        reply = ttk.Frame(target)
+        reply.pack(fill="x")
+        self.reply_button = ttk.Radiobutton(reply, text="Add a reply to", variable=self.target_var, value="reply", command=self.update_preview)
+        self.reply_button.pack(side="left")
         self.duplicate_var = tk.StringVar()
-        self.duplicate_box = ttk.Combobox(target, textvariable=self.duplicate_var, state="readonly")
-        self.duplicate_box.pack(fill="x", padx=(20, 0))
+        self.duplicate_box = ttk.Combobox(reply, textvariable=self.duplicate_var, state="readonly")
+        self.duplicate_box.pack(side="left", fill="x", expand=True, padx=(t.px(10), 0))
         self.duplicate_box.bind("<<ComboboxSelected>>", lambda _e: (self.target_var.set("reply"), self.update_preview()))
-        self.subject = ttk.Label(frame, text="", wraplength=660, justify="left")
-        self.subject.grid(row=4, column=0, columnspan=2, sticky="w", pady=6)
+        preview, self.subject = self.panel(frame)
+        preview.grid(row=8, column=0, sticky="ew", pady=t.px(14))
         actions = ttk.Frame(frame)
-        actions.grid(row=5, column=0, columnspan=2, sticky="ew")
+        actions.grid(row=9, column=0, sticky="ew")
         ttk.Button(actions, text="Check post", command=self.update_preview).pack(side="left")
-        self.confirm_button = ttk.Button(actions, text="Upload and publish", command=self.confirm)
+        self.confirm_button = ttk.Button(actions, text="Upload and publish", style="Primary.TButton", command=self.confirm)
         self.confirm_button.pack(side="right")
         return frame
 
@@ -356,6 +480,9 @@ class App(ttk.Frame):
         self.duplicates = {f"{d.get('title')} (#{d.get('id')})": d["id"] for d in review["duplicates"]}
         self.duplicate_box.configure(values=list(self.duplicates))
         self.duplicate_var.set("")
+        replies = ["!disabled"] if review["duplicates"] else ["disabled"]
+        self.reply_button.state(replies)
+        self.duplicate_box.state(replies)
         self.target_var.set("thread")
         self.show("Review")
         self.apply_edition()
@@ -378,6 +505,8 @@ class App(ttk.Frame):
         chosen = self.review_data["suggestions"][index] if index >= 0 else {}
         for key, var in self.field_vars.items():
             var.set(fields.get(key) or str(chosen.get(key) or ""))
+        self.description.delete("1.0", "end")
+        self.description.insert("1.0", fields.get("description") or str(chosen.get("description") or ""))
         conflicts = uploader.Uploader.conflicts(fields, chosen)
         if conflicts:
             self.say("The file tags disagree with this edition for: " + ", ".join(conflicts) + ". The file tags are kept; edit them if needed.")
@@ -385,11 +514,15 @@ class App(ttk.Frame):
 
     def fields(self):
         manual = {k: v.get().strip() for k, v in self.field_vars.items()}
+        manual["description"] = self.description.get("1.0", "end").strip()
         discussion = self.duplicates.get(self.duplicate_var.get()) if self.target_var.get() == "reply" else None
         if self.target_var.get() == "reply" and not discussion:
             raise uploader.UploaderError("Choose the existing release to reply to.")
         accept = bool(self.review_data["duplicates"]) and not discussion
         return self.app.compose_fields(self.review_data, manual, self.chosen_index(), accept, discussion), discussion
+
+    def field_error(self, error: uploader.UploaderError) -> None:
+        self.fail(error, self.field_entries["author"] if "author" in str(error).lower() else self.duplicate_box)
 
     def update_preview(self):
         if not self.review_data or self.worker.busy:
@@ -397,7 +530,7 @@ class App(ttk.Frame):
         try:
             fields, discussion = self.fields()
         except uploader.UploaderError as exc:
-            self.fail(exc, self.field_entries["author"] if "author" in str(exc).lower() else self.duplicate_box)
+            self.field_error(exc)
             return
         self.subject.configure(text="Checking the forum post…")
         self.worker.run(self.app.preview, self.review_data, fields, discussion,
@@ -416,7 +549,7 @@ class App(ttk.Frame):
         try:
             fields, discussion = self.fields()
         except uploader.UploaderError as exc:
-            self.fail(exc, self.field_entries["author"])
+            self.field_error(exc)
             return
         self.say("Preparing the job…", "busy")
 
@@ -431,24 +564,33 @@ class App(ttk.Frame):
     # Job
 
     def build_job(self):
+        t = self.theme
         frame = ttk.Frame(self.body)
         frame.columnconfigure(0, weight=1)
-        frame.rowconfigure(3, weight=1)
-        self.job_title = ttk.Label(frame, text="", font=("TkDefaultFont", 12, "bold"))
+        frame.rowconfigure(4, weight=1)
+        self.job_title = ttk.Label(frame, text="", style="Title.TLabel", wraplength=t.px(880), justify="left")
         self.job_title.grid(row=0, column=0, sticky="w")
-        self.step_labels = []
         steps = ttk.Frame(frame)
-        steps.grid(row=1, column=0, sticky="ew", pady=6)
-        for name, _states in STEPS:
-            label = ttk.Label(steps, text=name)
-            label.pack(anchor="w")
+        steps.grid(row=1, column=0, sticky="ew", pady=(t.px(18), t.px(16)))
+        self.step_labels, self.step_lines = [], []
+        for i, (name, _states) in enumerate(STEPS):
+            if i:
+                line = t.rule(steps, height=t.px(2))
+                line.grid(row=0, column=2 * i - 1, sticky="ew", padx=t.px(12))
+                steps.columnconfigure(2 * i - 1, weight=1)
+                self.step_lines.append(line)
+            label = ttk.Label(steps, text=name, image=t.steps["todo"], compound="left", style="Step.TLabel")
+            label.grid(row=0, column=2 * i)
             self.step_labels.append(label)
-        self.job_reason = ttk.Label(frame, text="", wraplength=660, justify="left")
-        self.job_reason.grid(row=2, column=0, sticky="w")
+        self.reason_panel, self.job_reason = self.panel(frame)
+        self.reason_panel.grid(row=2, column=0, sticky="ew")
+        self.section(frame, 3, "Activity", span=1, top=16)
         self.log = tk.Text(frame, height=8, state="disabled", wrap="word")
-        self.log.grid(row=3, column=0, sticky="nsew", pady=6)
+        t.text(self.log)
+        self.log.grid(row=4, column=0, sticky="nsew")
+        self.log_text = None
         self.actions = ttk.Frame(frame)
-        self.actions.grid(row=4, column=0, sticky="ew")
+        self.actions.grid(row=5, column=0, sticky="ew", pady=(t.px(14), 0))
         return frame
 
     def job_step(self, job):
@@ -461,19 +603,23 @@ class App(ttk.Frame):
     def refresh_job(self):
         if not self.job_id:
             self.job_title.configure(text="No job yet")
+            self.job_reason.configure(text="Start a new release to follow its progress here.")
             return
         job = self.app.store.get(self.job_id)
         state = job["state"]
         self.job_title.configure(text=job["data"].get("subject") or job["title"])
         current = next((i for i, (_n, states) in enumerate(STEPS) if state in states), None)
-        for i, (label, (name, _)) in enumerate(zip(self.step_labels, STEPS)):
+        for i, label in enumerate(self.step_labels):
             if state in DONE_STATES or (current is not None and i < current):
-                mark = "✓"
+                icon, style = "done", "StepDone.TLabel"
             elif i == current:
-                mark = "!" if state in ATTENTION else "▶"
+                icon, style = ("attention" if state in ATTENTION else "now"), "StepNow.TLabel"
             else:
-                mark = "·"
-            label.configure(text=f"{mark}  {name}")
+                icon, style = "todo", "Step.TLabel"
+            label.configure(image=self.theme.steps[icon], style=style)
+        for i, line in enumerate(self.step_lines, 1):
+            reached = state in DONE_STATES or (current is not None and i <= current)
+            line.configure(background=C["good" if reached else "rule"])
         busy = self.worker.busy
         working = busy and BUSY_TEXT.get(state)
         headline = working or STATE_TEXT.get(state, state)
@@ -486,12 +632,21 @@ class App(ttk.Frame):
         if state == "waiting_index" and job.get("next_check_at"):
             text += f" Next check {time.strftime('%H:%M', time.localtime(job['next_check_at']))}."
         self.job_reason.configure(text=text)
+        self.reason_panel.bar.configure(background=C["good" if state in DONE_STATES else "error" if state in ATTENTION else "signal"])
         lines = list(self.app.current.lines) if self.app.current else job["data"].get("log", [])
-        self.log.configure(state="normal")
-        self.log.delete("1.0", "end")
-        self.log.insert("end", "\n".join(lines[-40:]))
-        self.log.configure(state="disabled")
-        self.render_actions(job)
+        log_text = "\n".join(lines[-40:])
+        if log_text != self.log_text:
+            self.log_text = log_text
+            self.log.configure(state="normal")
+            self.log.delete("1.0", "end")
+            self.log.insert("end", log_text)
+            self.log.see("end")
+            self.log.configure(state="disabled")
+        # Rebuild the buttons only when they change, so hover and keyboard focus survive the 1 s refresh.
+        actions_key = (state, busy, bool(self.app.current), bool(job["data"].get("receipt")), "rejected" in job["data"])
+        if actions_key != self.actions_key:
+            self.actions_key = actions_key
+            self.render_actions(job)
         # Rewrite the status line only when the job moves on, so a reported error stays readable.
         if (state, busy) != self.status_key:
             self.status_key = (state, busy)
@@ -502,28 +657,29 @@ class App(ttk.Frame):
         for child in self.actions.winfo_children():
             child.destroy()
         state, busy = job["state"], self.worker.busy
+        gap = self.theme.px(8)
 
-        def add(text, command, side="left"):
-            button = ttk.Button(self.actions, text=text, command=command)
-            button.pack(side=side, padx=(0, 4))
+        def add(text, command, side="left", primary=False):
+            button = ttk.Button(self.actions, text=text, command=command, style="Primary.TButton" if primary else "TButton")
+            button.pack(side=side, padx=(0, gap) if side == "left" else (gap, 0))
             if busy and text != "Stop upload":
                 button.state(["disabled"])
 
         if state == "uploading" and self.app.current:
             add("Stop upload", self.stop_upload)
         if state in ("draft", "prepared"):
-            add("Start", lambda: self.run_job(self.app.start))
+            add("Start", lambda: self.run_job(self.app.start), primary=True)
         if state in ("waiting_index", "paused", "upload_uncertain"):
             add("Check again", lambda: self.run_job(lambda j: self.app.resume(j, recheck=True)))
             add("Verify NZB…", self.verify_nzb)
         if state == "upload_uncertain":
             add("Upload again…", self.upload_again)
         if state in ("ready", "publishing"):
-            add("Publish now", lambda: self.run_job(self.app.resume))
+            add("Publish now", lambda: self.run_job(self.app.resume), primary=True)
         if state == "error" and "rejected" in job["data"]:
-            add("Change board…", self.change_board)
+            add("Change board…", self.change_board, primary=True)
         if receipt := job["data"].get("receipt"):
-            add("Open forum post", lambda: webbrowser.open(receipt["url"]), side="right")
+            add("Open forum post", lambda: webbrowser.open(receipt["url"]), side="right", primary=True)
         if state in DONE_STATES or state == "error":
             add("New release", lambda: self.show("New release"), side="right")
 
@@ -562,14 +718,17 @@ class App(ttk.Frame):
             self.say("This forum account has no boards open to publishing. Ask staff to grant access.", "error")
             return
         self.say("Choose a board for this release.")
+        t = self.theme
         choices = board_choices(boards)
-        top = tk.Toplevel(self.root, padx=12, pady=8)
+        top = tk.Toplevel(self.root, background=C["paper"], padx=t.px(22), pady=t.px(18))
         top.title("Change board")
         top.transient(self.root)
+        top.bind("<Escape>", lambda _e: top.destroy())
         var = tk.StringVar()
-        ttk.Label(top, text="Publish this release on:").pack(anchor="w")
+        ttk.Label(top, text="Change board", style="Strong.TLabel").pack(anchor="w")
+        ttk.Label(top, text="The forum refused this board. Publish the same upload on:", style="Muted.TLabel").pack(anchor="w", pady=(t.px(4), t.px(10)))
         box = ttk.Combobox(top, textvariable=var, values=list(choices), state="readonly", width=40)
-        box.pack(fill="x", pady=6)
+        box.pack(fill="x")
         box.focus_set()
 
         def publish():
@@ -577,8 +736,11 @@ class App(ttk.Frame):
             top.destroy()
             self.run_job(lambda j: self.app.retarget(j, slug, None))
 
-        button = ttk.Button(top, text="Publish there", command=publish, state="disabled")
-        button.pack(anchor="e")
+        buttons = ttk.Frame(top)
+        buttons.pack(fill="x", pady=(t.px(16), 0))
+        button = ttk.Button(buttons, text="Publish there", style="Primary.TButton", command=publish, state="disabled")
+        button.pack(side="right")
+        ttk.Button(buttons, text="Cancel", command=top.destroy).pack(side="right", padx=(0, t.px(8)))
         box.bind("<<ComboboxSelected>>", lambda _e: button.state(["!disabled"]))
 
     def tick(self):
@@ -600,10 +762,11 @@ def main() -> None:
     if args.prototype:
         import prototype
         backend = prototype.SimulatedUploader()
-        prototype.add_menu(root, backend)
     else:
         backend = uploader.Uploader(uploader.Store(uploader.data_dir()), uploader.Vault())
     App(root, backend)
+    if args.prototype:
+        prototype.add_menu(root, backend)
     root.mainloop()
 
 
