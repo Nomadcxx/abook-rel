@@ -10,13 +10,20 @@ The code lives at https://github.com/Nomadcxx/abook-rel. So far I've run it on L
 
 - **A forum account that can publish.** That means the Uploader rank (15 approved release threads, or awarded by a moderator or admin) and a publishing grant from a moderator or admin. Then make an API key: the [Making an API key](https://abook.link/d/112498) guide on the forum walks you through it.
 - **A Usenet provider** that lets you post over TLS.
-- **Python 3.12 or newer.**
-- **Four free tools:** FFprobe (part of FFmpeg), 7-Zip, par2 and [Nyuu 0.4.2](https://github.com/animetosho/Nyuu/releases/tag/v0.4.2).
+- **To run it from source:** Python 3.12 or newer, plus four free tools: FFprobe (part of FFmpeg), 7-Zip, par2 and [Nyuu 0.4.2](https://github.com/animetosho/Nyuu/releases/tag/v0.4.2). The download below has the tools in it and needs no Python.
 - **A keyring** for your keys and passwords. Windows has Credential Manager built in. On Linux you need GNOME Keyring or KWallet running, which most desktops have. The app refuses to store secrets in a plain file.
 
 ## Install
 
-### Windows
+### The download
+
+1. Open [Releases](https://github.com/Nomadcxx/abook-rel/releases) and get the Windows zip or the Linux tar.gz.
+2. Unpack it wherever you keep programs.
+3. Run `abook-uploader.exe` on Windows, or `abook-uploader` on Linux.
+
+FFprobe, 7-Zip, par2 and Nyuu sit in its `tools` folder, and the app uses them when the Tools fields in Setup are blank. I don't sign the Windows build, so Windows may stop it the first time: press **More info**, then **Run anyway**. To update, unpack the new version over the old folder. Your jobs and settings live elsewhere and stay put.
+
+### From source on Windows
 
 1. Install Python from [python.org](https://www.python.org/downloads/) and tick **Add python.exe to PATH** in the installer.
 2. On the [GitHub page](https://github.com/Nomadcxx/abook-rel), press **Code → Download ZIP** and unzip it somewhere. If you use git: `git clone https://github.com/Nomadcxx/abook-rel.git`.
@@ -33,7 +40,7 @@ The code lives at https://github.com/Nomadcxx/abook-rel. So far I've run it on L
 
 If the app can't find a tool, put its full path in Setup under **Tools**. 7-Zip installs to `C:\Program Files\7-Zip\7z.exe`.
 
-### Linux
+### From source on Linux
 
 Install Python and the tools from your package manager.
 
@@ -64,7 +71,7 @@ The app opens on Setup the first time.
 
 - **Forum.** The address is filled in. Paste your API key and press **Test and save**. Pick the board you post to, then press **Test and save** again.
 - **Usenet server.** Your provider's server, TLS port (563 for most providers), username, password and connections (3 is plenty). Leave the newsgroup as `alt.binaries.audiobooks`.
-- **Tools.** Leave these blank if the tools are on your PATH. Otherwise give the full path to each one.
+- **Tools.** Leave these blank to use the copies that come with the download, or the tools on your PATH if you run from source. Otherwise give the full path to each one.
 - **Index.** An NZBIndex API key is optional. With one, the app checks for you that the release shows up on an index.
 - **Publish.** "As soon as the upload is confirmed" posts the thread once the upload is done. "After an index lists the release" waits until an index shows it, which can take hours.
 
