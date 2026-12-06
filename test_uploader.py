@@ -541,8 +541,7 @@ class WorkflowTest(WorkflowBase):
         with mock.patch.object(uploader.usenet, "check_nntp", return_value="200 news.invalid ready"):
             with self.assertRaises(uploader.UploaderError) as caught:
                 self.app.test_setup()
-        self.assertIn("publishing grant", str(caught.exception))
-        self.assertIn("Uploader", str(caught.exception))
+        self.assertIn("Uploader group", str(caught.exception))
 
     def test_rotated_key_and_rejected_publish(self):
         job = self.app.start(self.prepared(choose=0)["id"])

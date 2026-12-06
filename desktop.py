@@ -74,8 +74,8 @@ ROUTINE_REASONS = {"awaiting confirmation", "release files built and verified", 
 # Two columns of (section, note, fields); a field is (setting, label, secret). "board" is the board picker.
 SETUP_COLUMNS = [
     [("Forum", "Get a key on the forum: your name → Settings → Security → API keys. Create a full key, not a read-only "
-               "one; it starts with abook_. Publishing also needs the Uploader rank, which comes with 15 approved release threads "
-               "or from a moderator, plus a publishing grant from a moderator or admin. That page says which your account still lacks.",
+               "one; it starts with abook_. Publishing also needs the Uploader group, which a moderator or admin adds. "
+               "That page says what your account can do.",
       [("forum_url", "Forum address", False), ("forum_key", "API key", True), ("board", "Board", False)]),
      ("Tools", "Leave blank to use the copy that came with the app." if uploader.BUNDLED_TOOLS else "Leave blank to use the program on your PATH.",
       [("tool_ffprobe", "FFprobe", False), ("tool_7z", "7-Zip", False), ("tool_par2", "par2", False), ("tool_nyuu", "Nyuu", False)])],
