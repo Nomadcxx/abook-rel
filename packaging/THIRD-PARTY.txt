@@ -36,4 +36,4 @@ Source code
     Each release at https://github.com/Nomadcxx/abook-rel/releases carries the
     source archives for FFmpeg, 7-Zip, par2cmdline-turbo and Nyuu that match
     the programs in that release's downloads. The uploader's own code is the
-    repository itself.
+    repository itself, under the GNU GPL 3.0, see abook-uploader-GPL-3.0.txt.

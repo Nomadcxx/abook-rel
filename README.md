@@ -164,3 +164,7 @@ ABOOK_NYUU=/path/to/nyuu python3 -m unittest discover -p 'test_*.py'
 ```
 
 The second form also posts generated files with the real Nyuu binary to a test server on your own machine and checks the Message-IDs it produces. `python3 desktop.py --prototype` opens the app against simulated uploads and a simulated forum, so you can click through every screen without posting anything.
+
+## License
+
+GPL 3.0, see [LICENSE](LICENSE). The tools in the download keep their own licenses, listed in `licenses/THIRD-PARTY.txt`.

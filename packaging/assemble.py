@@ -36,6 +36,7 @@ def main() -> None:
     shutil.copytree(bundle / "tools", app / "tools", dirs_exist_ok=True)
     shutil.copytree(bundle / "licenses", app / "licenses", dirs_exist_ok=True)
     shutil.copy2(HERE / "THIRD-PARTY.txt", app / "licenses" / "THIRD-PARTY.txt")
+    shutil.copy2(HERE.parent / "LICENSE", app / "licenses" / "abook-uploader-GPL-3.0.txt")
     shutil.copy2(python_license(), app / "licenses" / "Python-LICENSE.txt")
     if os.name != "nt":
         for tool in (app / "tools").iterdir():
