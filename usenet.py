@@ -294,7 +294,7 @@ class NyuuProcess:
     def __init__(self, nyuu: str, config_path: Path, files: list[Path], secrets: list[str], cwd: Path):
         self.secrets = [s for s in secrets if s]
         self.lines: collections.deque[str] = collections.deque(maxlen=200)
-        creation = {"start_new_session": True} if os.name != "nt" else {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+        creation = {"start_new_session": True} if os.name != "nt" else {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
         self.process = subprocess.Popen(
             [nyuu, "--config", str(config_path), "--", *[str(f) for f in files]],
             cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **creation,
@@ -344,7 +344,8 @@ def process_alive(pid: int | None) -> bool:
     if not pid:
         return False
     if os.name == "nt":
-        result = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True, check=False)
+        result = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True, check=False,
+                                stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
         return str(pid) in result.stdout
     try:
         os.kill(pid, 0)

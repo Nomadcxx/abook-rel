@@ -41,6 +41,8 @@ import usenet
 
 APP = "abook-uploader"
 NYUU_VERSION = "0.4.2"
+# A packaged build carries FFprobe, 7-Zip, par2 and Nyuu in a folder next to its executable.
+BUNDLED_TOOLS = Path(sys.executable).parent / "tools" if getattr(sys, "frozen", False) else None
 FORUM_URL = "https://abook.link"
 KEY_PREFIX = "abook_"  # DeveloperAccess::TOKEN_PREFIX on the forum
 KEY_HELP = "Create one on the forum under your avatar > Settings > Security > API keys, as a full key rather than read-only."
@@ -324,7 +326,12 @@ class Uploader:
                              connections=int(s("usenet_connections") or 3))
 
     def tool(self, name: str) -> str:
-        return self.store.setting(f"tool_{name}") or name
+        """The path set in Setup, else the bundled copy, else the name for a PATH lookup."""
+        if setting := self.store.setting(f"tool_{name}"):
+            return setting
+        if BUNDLED_TOOLS and (bundled := BUNDLED_TOOLS / (f"{name}.exe" if os.name == "nt" else name)).is_file():
+            return str(bundled)
+        return name
 
     def check_tools(self) -> dict[str, str | None]:
         return {

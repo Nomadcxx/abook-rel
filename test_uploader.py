@@ -739,6 +739,23 @@ class ToolVersionTest(unittest.TestCase):
                 self.assertEqual(re.search(uploader.SEVEN_ZIP_BANNER, banner).group(1), version)
 
 
+class BundledToolTest(unittest.TestCase):
+    def test_setup_path_then_bundled_copy_then_path_lookup(self):
+        home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, home)
+        app = uploader.Uploader(uploader.Store(home / "home"), uploader.Vault(MemoryKeyring()))
+        app.store.set_setting("tool_nyuu", "/opt/nyuu")
+        bundled = home / "tools"
+        bundled.mkdir()
+        for name in ("par2", "nyuu"):
+            (bundled / (f"{name}.exe" if os.name == "nt" else name)).write_text("")
+        with mock.patch.object(uploader, "BUNDLED_TOOLS", bundled):
+            self.assertEqual(app.tool("nyuu"), "/opt/nyuu")
+            self.assertEqual(Path(app.tool("par2")).parent, bundled)
+            self.assertEqual(app.tool("7z"), "7z")
+        self.assertEqual(app.tool("par2"), "par2")
+
+
 class BookFoldersTest(unittest.TestCase):
     def test_each_subfolder_with_audio_is_one_book(self):
         parent = Path(tempfile.mkdtemp())

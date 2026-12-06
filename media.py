@@ -96,9 +96,14 @@ def natural_key(name: str) -> list:
 
 
 def run(argv: list[str], *, stdin: str | None = None, timeout: int = TOOL_TIMEOUT, cwd: Path | None = None) -> subprocess.CompletedProcess:
-    """Run a tool without a shell. Output is captured and never echoed with secrets."""
+    """Run a tool without a shell. Output is captured and never echoed with secrets.
+
+    Tools never see a console: on Windows a windowed app would otherwise open one for each call.
+    """
+    feed = {"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}
     try:
-        return subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=timeout, cwd=cwd, check=False)
+        return subprocess.run(argv, **feed, capture_output=True, text=True, timeout=timeout, cwd=cwd, check=False,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except FileNotFoundError as exc:
         raise MediaError(f"{Path(argv[0]).name} is not installed or not on PATH.") from exc
     except subprocess.TimeoutExpired as exc:
