@@ -1,0 +1,39 @@
+abook release uploader: the other people's software in this download
+
+I ship four tools with the uploader so you don't have to install them. Each one
+keeps its own license, and the texts sit in this folder next to this file.
+
+FFprobe 9.1 (tools/ffprobe)
+    From FFmpeg, https://ffmpeg.org
+    License: GNU LGPL 2.1 or later, see FFmpeg-LGPL-2.1.txt
+    I build it from ffmpeg-9.1.tar.xz with packaging/build_ffprobe.sh in the
+    uploader repository. That build reads MP3 and M4B and leaves out
+    everything GPL.
+
+7-Zip 26.06 (tools/7z)
+    By Igor Pavlov, https://www.7-zip.org
+    License: GNU LGPL 2.1 for most of the code, with the unRAR restriction
+    and BSD licenses for some parts, see 7-Zip-License.txt
+    I copy it unchanged from the official release: 7zzs on Linux,
+    x64/7za.exe on Windows, renamed to 7z.
+
+par2cmdline-turbo 1.5.0 (tools/par2)
+    https://github.com/animetosho/par2cmdline-turbo
+    License: GNU GPL 2.0 or later, see par2cmdline-turbo-GPL-2.0.txt
+    I copy it unchanged from the official release.
+
+Nyuu 0.4.2 (tools/nyuu)
+    https://github.com/animetosho/Nyuu
+    License: CC0 1.0, public domain.
+    The program carries Node.js 12.22.12 inside it. Node's license, with the
+    licenses of the libraries Node bundles, is in Node.js-LICENSE.txt.
+    I copy it unchanged from the official release.
+
+The app itself runs on Python (Python-LICENSE.txt), Tcl/Tk and keyring, packed
+with PyInstaller.
+
+Source code
+    Each release at https://github.com/Nomadcxx/abook-rel/releases carries the
+    source archives for FFmpeg, 7-Zip, par2cmdline-turbo and Nyuu that match
+    the programs in that release's downloads. The uploader's own code is the
+    repository itself.

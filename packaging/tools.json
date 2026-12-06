@@ -1,0 +1,73 @@
+{
+  "_comment": "Upstream files for a packaged build, pinned by SHA-256. fetch_tools.py reads this. files maps an archive member (\"\" for the file itself) to its place in the bundle. Entries marked source are the corresponding source attached to each release. FFprobe is built from the FFmpeg archive by build_ffprobe.sh.",
+  "entries": [
+    {
+      "url": "https://github.com/animetosho/Nyuu/releases/download/v0.4.2/nyuu-v0.4.2-linux-amd64.tar.xz",
+      "sha256": "bbea69ffaf1d8ed3465935157e3842fe7a38bade2703504879eb8bc7c0a83dff",
+      "platform": "linux",
+      "files": {"nyuu": "tools/nyuu"}
+    },
+    {
+      "url": "https://github.com/animetosho/Nyuu/releases/download/v0.4.2/nyuu-v0.4.2-win32.7z",
+      "sha256": "b14eb105e064ec2bd8f6d872c1c652a9943ea54d767c80554617f4eff6c801b8",
+      "platform": "windows",
+      "files": {"nyuu.exe": "tools/nyuu.exe"}
+    },
+    {
+      "url": "https://github.com/animetosho/par2cmdline-turbo/releases/download/v1.5.0/par2cmdline-turbo-1.5.0-linux-amd64.zip",
+      "sha256": "5a9f64386813456693c2ea1fb7649436fe7544bbdf97fd73b3483dfcc8aca464",
+      "platform": "linux",
+      "files": {"par2": "tools/par2"}
+    },
+    {
+      "url": "https://github.com/animetosho/par2cmdline-turbo/releases/download/v1.5.0/par2cmdline-turbo-1.5.0-win-x64.zip",
+      "sha256": "873a6f25822415f432224cc6f734407ca2732004184e002960fc68ed1e99c5d7",
+      "platform": "windows",
+      "files": {"par2.exe": "tools/par2.exe"}
+    },
+    {
+      "url": "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-linux-x64.tar.xz",
+      "sha256": "2b539cf067b2ad48e1baa5093dbaa8818b73542d1222a0ffde9dc5f2922ea62e",
+      "platform": "linux",
+      "files": {"7zzs": "tools/7z", "License.txt": "licenses/7-Zip-License.txt"}
+    },
+    {
+      "url": "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-extra.7z",
+      "sha256": "396c180f12d2247c24b0b1fcd482c6fc2a2700f61211ffede1061dd971f5e104",
+      "platform": "windows",
+      "files": {"x64/7za.exe": "tools/7z.exe", "License.txt": "licenses/7-Zip-License.txt"}
+    },
+    {
+      "url": "https://raw.githubusercontent.com/nodejs/node/v12.22.12/LICENSE",
+      "name": "node-v12.22.12-LICENSE",
+      "sha256": "df860a8d58ee82e1acf4f1842352ed5d5644c769d050ccaa74807f4fc1e31365",
+      "platform": "all",
+      "files": {"": "licenses/Node.js-LICENSE.txt"}
+    },
+    {
+      "url": "https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz",
+      "sha256": "1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433",
+      "platform": "all",
+      "source": true,
+      "files": {"ffmpeg-9.1/COPYING.LGPLv2.1": "licenses/FFmpeg-LGPL-2.1.txt"}
+    },
+    {
+      "url": "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-src.tar.xz",
+      "sha256": "a4e374c8f864f51df48c2cfd0e1413ec3b2ea030deae852d6a655402ebb61ac4",
+      "source": true
+    },
+    {
+      "url": "https://github.com/animetosho/par2cmdline-turbo/releases/download/v1.5.0/par2cmdline-turbo-1.5.0.tar.xz",
+      "sha256": "035584144d3ac3b08fb5d7d4b844f60cf97404b6469f6aed7d9b9430a25bef0e",
+      "platform": "all",
+      "source": true,
+      "files": {"par2cmdline-turbo-1.5.0/COPYING": "licenses/par2cmdline-turbo-GPL-2.0.txt"}
+    },
+    {
+      "url": "https://github.com/animetosho/Nyuu/archive/refs/tags/v0.4.2.tar.gz",
+      "name": "Nyuu-0.4.2.tar.gz",
+      "sha256": "cbeb27738b8af11a3a6053bf6cd6205c30bce8c16aa7c7068358108999aff27e",
+      "source": true
+    }
+  ]
+}

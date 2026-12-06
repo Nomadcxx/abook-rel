@@ -1,0 +1,93 @@
+# Packaged builds for Windows and Linux with FFprobe, 7-Zip, par2 and Nyuu inside.
+# Run it by hand for test builds (Actions artifacts), or push a v* tag for a draft release
+# that carries the builds and the tools' source archives.
+name: Build
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  ffprobe:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        target: [linux, windows]
+    steps:
+      - uses: actions/checkout@v7
+      - if: matrix.target == 'windows'
+        run: sudo apt-get update && sudo apt-get install -y mingw-w64
+      - run: python3 packaging/fetch_tools.py sources sources
+      - run: packaging/build_ffprobe.sh sources/ffmpeg-9.1.tar.xz ${{ matrix.target }} out
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ffprobe-${{ matrix.target }}
+          path: out/
+
+  build:
+    needs: ffprobe
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux
+            os: ubuntu-24.04
+          - target: windows
+            os: windows-2025
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v8
+        with:
+          name: ffprobe-${{ matrix.target }}
+          path: bundle/tools
+      - run: python packaging/fetch_tools.py ${{ matrix.target }} bundle
+      - run: pip install -r requirements.txt pyinstaller==6.22.3 pillow==13.0.0
+      - name: Tests against the bundled tools
+        if: matrix.target == 'linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          chmod +x bundle/tools/*
+          PATH="$PWD/bundle/tools:$PATH" ABOOK_NYUU="$PWD/bundle/tools/nyuu" python -m unittest discover -p 'test_*.py'
+      - run: pyinstaller --noconfirm packaging/abook-uploader.spec
+      - name: Add the tools and licenses, check them and pack
+        run: |
+          version=${GITHUB_REF_NAME}
+          [[ $GITHUB_REF == refs/tags/v* ]] || version=dev-${GITHUB_SHA::7}
+          python packaging/assemble.py bundle dist "abook-uploader-$version-${{ matrix.target }}-x64"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: abook-uploader-${{ matrix.target }}
+          path: dist/abook-uploader-*-x64.*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: abook-uploader-*
+          path: dist
+          merge-multiple: true
+      - run: python3 packaging/fetch_tools.py sources sources
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "abook release uploader $GITHUB_REF_NAME" \
+            --notes "Get the Windows zip or the Linux tar.gz, unpack it and run abook-uploader. FFprobe, 7-Zip, par2 and Nyuu come inside. The other archives are the source code for those four tools, which their licenses ask me to offer. licenses/THIRD-PARTY.txt in the download says which is which." \
+            dist/* sources/*
