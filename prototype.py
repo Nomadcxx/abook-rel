@@ -34,20 +34,41 @@ class MemoryKeyring:
 
 
 class SimulatedForum:
+    base = "https://abook.link"
+
     def __init__(self, options):
         self.options, self.receipts = options, {}
 
     def request(self, method, path, *, query=None, body=None, headers=None):
-        time.sleep(0.4)
+        time.sleep(0.3)
         if path == "/capabilities":
             return uploader.ForumResponse(200, {"accountId": "41", "scopes": ["catalogue:read", "releases:publish"],
                                                 "boards": [{"slug": "fantasy", "name": "Fantasy"}, {"slug": "science-fiction", "name": "Science Fiction"}]})
+        if path == "/books":
+            q = query or {}
+            term = (q.get("title") or q.get("author") or q.get("series") or "").lower()
+            items = [{
+                "id": "88213",
+                "url": "https://abook.link/d/88213-ada-writer-the-glass-meridian-2019",
+                "subject": "Ada Writer - Meridian 02 - The Glass Meridian (2019)",
+                "board": {"slug": "fantasy", "name": "Fantasy", "child": None},
+                "metadataSource": "structured",
+                "book": {"title": "The Glass Meridian", "author": "Ada Writer", "narrator": "Sam Reader", "format": "M4B", "year": "2019"},
+            }]
+            matched = [i for i in items if not term or term in i["subject"].lower()]
+            return uploader.ForumResponse(200, {"items": matched, "nextBefore": None})
         if path == "/releases/validate":
             r = body["release"]
             series = f" - {r['series']} {r.get('seriesNumber', '')}".rstrip() if r.get("series") else ""
+            board_names = {"fantasy": "Fantasy", "science-fiction": "Science Fiction"}
             destination = ({"type": "reply", "discussionId": body["destination"]["discussionId"], "subject": "Ada Writer - The Glass Meridian (2019)"}
-                           if "discussionId" in body["destination"] else {"type": "thread", "boardSlug": body["destination"]["boardSlug"], "boardName": "Fantasy"})
-            return uploader.ForumResponse(200, {"valid": True, "subject": f"{r['author']}{series} - {r['title']} ({r.get('year', '2024')})", "destination": destination})
+                           if "discussionId" in body["destination"] else {
+                               "type": "thread", "boardSlug": body["destination"]["boardSlug"],
+                               "boardName": board_names.get(body["destination"]["boardSlug"], body["destination"]["boardSlug"]),
+                           })
+            year = r.get("audiobookCopyright") or r.get("year")
+            suffix = f" ({year})" if year else ""
+            return uploader.ForumResponse(200, {"valid": True, "subject": f"{r['author']}{series} - {r['title']}{suffix}", "destination": destination})
         if path == "/releases":
             if self.options["reject"]:
                 self.options["reject"] = False
@@ -64,7 +85,7 @@ class SimulatedForum:
 
 
 class SimulatedIndex:
-    name = "NZBIndex (simulated)"
+    name = "Binsearch (simulated)"
 
     def __init__(self, app):
         self.app, self.checks = app, 0
@@ -94,7 +115,7 @@ class SimulatedUploader(uploader.Uploader):
         self.options = {"uncertain": False, "outage": False, "reject": False, "moderation": False}
         store = uploader.Store(Path(tempfile.mkdtemp(prefix="abook-prototype-")))
         for key, value in {"forum_url": "https://abook.link", "usenet_host": "news.example.invalid", "usenet_port": "563",
-                           "usenet_user": "example", "group": "alt.binaries.audiobooks", "board": "fantasy"}.items():
+                           "usenet_user": "example", "group": uploader.DEFAULT_GROUP, "board": "fantasy"}.items():
             store.set_setting(key, value)
         vault = uploader.Vault(MemoryKeyring())
         vault.set("usenet_password", "example")
@@ -104,8 +125,8 @@ class SimulatedUploader(uploader.Uploader):
     def forum(self):
         return self.simulated_forum
 
-    def index(self):
-        return self.simulated_index
+    def indexes(self):
+        return [self.simulated_index]
 
     def preflight(self):
         time.sleep(0.3)
@@ -124,13 +145,24 @@ class SimulatedUploader(uploader.Uploader):
             "boards": self.preflight()["boards"],
             "files": [str(f) for f in files],
             "audio": {"format": "MP3" if mp3 else "M4B", "duration": 36120.0, "size": 497_000_000, "tracks": len(files)},
-            "measured": {"format": "MP3" if mp3 else "M4B", "duration": "10h 02m", "fileCount": str(len(files)), "fileSize": "474.0 MiB"},
+            "measured": {"format": "MP3" if mp3 else "M4B", "duration": "10h 02m", "fileCount": str(len(files)), "fileSize": "474.0 MiB", "chapters": "24"},
             "fields": {"title": title, "author": author or "Ada Writer", "narrator": "Sam Reader"},
             "suggestions": [
-                {"title": title, "author": "Ada Writer", "narrator": "Sam Reader", "series": "Meridian", "seriesNumber": "2", "year": "2024", "source": "Audible"},
-                {"title": title, "author": "Ada Writer", "narrator": "Lee Other", "year": "2019", "source": "Open Library"},
+                {"title": title, "author": "Ada Writer", "narrator": "Sam Reader", "series": "Meridian", "seriesNumber": "2",
+                 "year": "2024", "publisher": "Tantor Audio", "abridged": "No", "tags": "Fantasy, Mystery",
+                 "coverUrl": "https://covers.openlibrary.org/b/id/1-L.jpg", "source": "Audible"},
+                {"title": title, "author": "Ada Writer", "narrator": "Lee Other", "year": "2019", "abridged": "No", "source": "Open Library"},
             ],
-            "duplicates": [{"id": "88213", "title": f"Ada Writer - {title} (2019)"}],
+            "duplicates": [{
+                "id": "88213",
+                "title": f"Ada Writer - {title} (2019)",
+                "url": "https://abook.link/d/88213",
+                "board": "Fantasy",
+                "narrator": "Sam Reader",
+                "format": "M4B",
+                "year": "2019",
+                "score": 0.92,
+            }],
         }
 
     def create_job(self, review, fields, discussion=None, board=None):

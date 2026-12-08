@@ -69,21 +69,21 @@ The app opens on Setup the first time.
 
 ![Setup](docs/img/setup.png)
 
-- **Forum.** The address is filled in. Paste your API key and press **Test and save**. Pick the board you post to, then press **Test and save** again.
-- **Usenet server.** Your provider's server, TLS port (563 for most providers), username, password and connections (3 is plenty). Leave the newsgroup as `alt.binaries.audiobooks`.
+- **Forum.** The address is filled in. Paste your API key and press **Test and save**. Pick your default board, then press **Test and save** again.
+- **Usenet server.** Your provider's server, TLS port (563 for most providers), username, password and connections (3 is plenty). Leave the newsgroup as `alt.binaries.mp3.abooks`. Leave Poster blank for a random `From` header on each upload.
 - **Tools.** Leave these blank to use the copies that come with the download, or the tools on your PATH if you run from source. Otherwise give the full path to each one.
-- **Index.** An NZBIndex API key is optional. With one, the app checks for you that the release shows up on an index.
+- **Index.** Binsearch is checked automatically without a key. An NZBIndex API key is optional; with one, the app checks NZBIndex first and falls back to Binsearch.
 - **Publish.** "As soon as the upload is confirmed" posts the thread once the upload is done. "After an index lists the release" waits until an index shows it, which can take hours.
 
 Your keys and passwords go into the keyring. The app never writes them to a file or shows them again.
 
 ### Posting a book
 
-1. On **New release**, type the book's title and press **Add files…**. Pick one M4B, or every MP3 of the book. Then press **Continue**.
+1. On **New release**, type the book's title and press **Add files…**. Pick the M4B/M4A file(s) or every MP3 track of the book. Then press **Continue**.
 
    ![New release](docs/img/new-release.png)
 
-2. **Review** reads the file tags and looks the book up. Pick the edition that matches (or "None of these"), fix anything wrong under **Book details**, and add a description. Under **Where to post**, start a new thread, or reply to the existing thread if the book is already on the forum. **Check post** shows the subject the forum will use.
+2. **Review** reads the file tags and looks the book up. Pick the edition that matches (or "None of these"), fix anything wrong under **Book details**, and add a description. Under **Where to post**, pick the board for a new thread, or open and reply to an existing thread if the duplicate check finds a match. **Check post** shows the subject the forum will use, and **Check duplicates** re-checks the catalogue after edits.
 
    ![Review](docs/img/review.png)
 
@@ -97,12 +97,12 @@ Give each book its own folder, and put those folders inside one folder. On **New
 
 ### After it's posted
 
-The post tells readers "Freshly uploaded: indexers can take up to 2 hours to list new posts." With an NZBIndex key, the app checks the index for up to 14 days. Once an index lists the release, the app deletes its packed copy. Your own audio files stay where they are.
+The post tells readers "Freshly uploaded: indexers can take up to 2 hours to list new posts." The app checks Binsearch (and NZBIndex, if you added a key) in the background for up to 14 days. Once an index lists the release, the app deletes its packed copy. Your own audio files stay where they are.
 
 ![Published, waiting for an index](docs/img/jobs-published.png)
 
-Without an NZBIndex key, the app can't check for you. Once the release shows up on Binsearch, search for the search string from your post with the group set to `alt.binaries.audiobooks`:
-`https://www.binsearch.info/search?q=SEARCHSTRING&gr=alt.binaries.audiobooks`. Tick the release, create the NZB, then press **Verify NZB…** in the app and answer **Yes**.
+To check Binsearch by hand at any time, press **Open on Binsearch** on the job, or search with `group=alt.binaries.mp3.abooks`:
+`https://www.binsearch.info/search?q=SEARCHSTRING&group=alt.binaries.mp3.abooks`. Tick the release, create the NZB, then press **Verify NZB…** in the app and answer **Yes**.
 
 If no index lists the release within 6 hours, the job turns red. Check Binsearch as above. If it isn't there, upload the book again as a reply to your thread. The app can't edit a post once it's up.
 
@@ -127,7 +127,8 @@ If no index lists the release within 6 hours, the job turns red. Check Binsearch
 
 ```sh
 python3 uploader.py setup                                  # same settings as the app's Setup
-python3 uploader.py prepare --title "Book" --file book.m4b # --file once per MP3 track
+python3 uploader.py check-dupes --title "Book" --author "Author" # check the catalogue for duplicates
+python3 uploader.py prepare --title "Book" --file book.m4b       # --file once per track; --board SLUG to override
 python3 uploader.py start JOB_ID
 python3 uploader.py resume JOB_ID [--wait] [--recheck]
 python3 uploader.py status JOB_ID
@@ -140,7 +141,7 @@ python3 uploader.py retry-upload JOB_ID                    # same as Upload agai
 python3 uploader.py retarget JOB_ID --board SLUG           # same as Change board
 ```
 
-`prepare` stops and tells you when it needs a decision: pick an edition with `--choose N` (`-1` for none), fill in fields such as `--author`, reply to an existing thread with `--discussion ID`, or post anyway with `--accept-duplicate`. `prepare-folder` skips any book that needs a decision and tells you why, so you can prepare that one on its own. `resume --wait` and `run-queue --wait` keep running the index checks until none is left.
+`prepare` stops and tells you when it needs a decision: pick an edition with `--choose N` (`-1` for none), fill in fields such as `--author`, `--cover-url`, `--abridged`, `--tags`, `--proxy-for` or `--board SLUG`, reply to an existing thread with `--discussion ID`, or post anyway with `--accept-duplicate`. `prepare-folder` skips any book that needs a decision and tells you why, so you can prepare that one on its own. `resume --wait` and `run-queue --wait` keep running the index checks until none is left.
 
 ## Your files and privacy
 

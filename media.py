@@ -21,7 +21,12 @@ from pathlib import Path
 VOLUME_MIB = 32
 RECOVERY_PERCENT = 10
 ARTICLE_BYTES = 700 * 1024  # Nyuu's default --article-size of 700K
-AUDIO_TYPES = {".m4b": "M4B", ".m4a": "M4B", ".mp3": "MP3"}
+AUDIO_TYPES = {".m4b": "M4B", ".m4a": "M4A", ".mp3": "MP3"}
+_CONTAINER_FAMILY = {"M4B": "MP4", "M4A": "MP4", "MP3": "MP3"}
+_DISC_SUFFIX_RE = re.compile(
+    r"[\s:,-]*(?:[\(\[]\s*)?(?:disc|disk|cd|part|pt\.?)\s*\d+(?:\s*(?:of|/)\s*\d+)?(?:\s*[\)\]])?\s*$",
+    re.IGNORECASE,
+)
 TOOL_TIMEOUT = 3600
 
 
@@ -41,6 +46,7 @@ class Track:
     tags: dict[str, str]
     disc: int | None = None
     track: int | None = None
+    chapters: int = 0
 
 
 @dataclass
@@ -57,20 +63,37 @@ class AudioSet:
     def size(self) -> int:
         return sum(t.size for t in self.tracks)
 
+    @property
+    def chapters(self) -> int:
+        return sum(t.chapters for t in self.tracks)
+
+    def _avg_bitrate(self) -> int:
+        weighted = [(t.bitrate, t.duration) for t in self.tracks if t.bitrate > 0 and t.duration > 0]
+        if weighted:
+            total_dur = sum(d for _, d in weighted)
+            return round(sum(b * d for b, d in weighted) / total_dur)
+        if self.duration > 0 and self.size > 0:
+            return round((self.size * 8) / self.duration)
+        return 0
+
     def release_fields(self) -> dict[str, str]:
         """Measured properties for the forum post. External metadata never overrides these."""
-        first = self.tracks[0]
+        dominant = max(self.tracks, key=lambda t: t.duration)
         hours, rest = divmod(int(round(self.duration)), 3600)
         minutes = rest // 60
-        return {
+        bitrate = self._avg_bitrate()
+        fields = {
             "format": self.format,
             "duration": f"{hours}h {minutes:02d}m",
             "fileCount": str(len(self.tracks)),
             "fileSize": human_size(self.size),
-            "bitrate": f"{round(first.bitrate / 1000)} kbps" if first.bitrate else "",
-            "sampleRate": f"{first.sample_rate / 1000:g} kHz" if first.sample_rate else "",
-            "channels": {1: "Mono", 2: "Stereo"}.get(first.channels, str(first.channels)),
+            "bitrate": f"{round(bitrate / 1000)} kbps" if bitrate else "",
+            "sampleRate": f"{dominant.sample_rate / 1000:g} kHz" if dominant.sample_rate else "",
+            "channels": {1: "Mono", 2: "Stereo"}.get(dominant.channels, str(dominant.channels)) if dominant.channels else "",
         }
+        if self.chapters > 0:
+            fields["chapters"] = str(self.chapters)
+        return fields
 
 
 def book_folders(parent: Path) -> list[tuple[str, list[Path]]]:
@@ -95,6 +118,11 @@ def natural_key(name: str) -> list:
     return [int(part) if part.isdigit() else part.casefold() for part in re.split(r"(\d+)", name)]
 
 
+def _norm_album(album: str) -> str:
+    cleaned = _DISC_SUFFIX_RE.sub("", album.strip())
+    return re.sub(r"\s+", " ", cleaned).casefold()
+
+
 def run(argv: list[str], *, stdin: str | None = None, timeout: int = TOOL_TIMEOUT, cwd: Path | None = None) -> subprocess.CompletedProcess:
     """Run a tool without a shell. Output is captured and never echoed with secrets.
 
@@ -116,7 +144,7 @@ def _number(value: str | None) -> int | None:
 
 
 def probe(path: Path, ffprobe: str = "ffprobe") -> Track:
-    result = run([ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", "--", str(path)], timeout=120)
+    result = run([ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", "-show_chapters", "--", str(path)], timeout=120)
     try:
         data = json.loads(result.stdout or "{}")
     except json.JSONDecodeError:
@@ -131,6 +159,7 @@ def probe(path: Path, ffprobe: str = "ffprobe") -> Track:
         raise MediaError(f"{path.name} is not a readable audio file.")
     stream = audio[0]
     tags = {k.lower(): str(v).strip() for k, v in {**fmt.get("tags", {}), **stream.get("tags", {})}.items() if str(v).strip()}
+    chapters = data.get("chapters")
     return Track(
         path=path,
         size=path.stat().st_size,
@@ -142,11 +171,12 @@ def probe(path: Path, ffprobe: str = "ffprobe") -> Track:
         tags=tags,
         disc=_number(tags.get("disc")),
         track=_number(tags.get("track")),
+        chapters=len(chapters) if isinstance(chapters, list) else 0,
     )
 
 
 def inspect(paths: list[Path], ffprobe: str = "ffprobe") -> AudioSet:
-    """Validate one M4B or one MP3 track set and return it in playback order."""
+    """Validate an M4B/M4A or MP3 track set for one book and return it in playback order."""
     if not paths:
         raise MediaError("Choose at least one audio file.")
     resolved = []
@@ -155,23 +185,24 @@ def inspect(paths: list[Path], ffprobe: str = "ffprobe") -> AudioSet:
         if not path.is_file():
             raise MediaError(f"{path.name} is not a local file.")
         if path.suffix.lower() not in AUDIO_TYPES:
-            raise MediaError(f"{path.name} is not an M4B or MP3 file.")
+            raise MediaError(f"{path.name} is not an M4B, M4A or MP3 file.")
         resolved.append(path.resolve())
     if len(set(resolved)) != len(resolved):
         raise MediaError("The same file was chosen twice.")
     kinds = {AUDIO_TYPES[p.suffix.lower()] for p in resolved}
-    if len(kinds) > 1:
-        raise MediaError("Choose either one M4B or the MP3 tracks of one book, not a mix.")
-    kind = kinds.pop()
-    if kind == "M4B" and len(resolved) > 1:
-        raise MediaError("Choose a single M4B file.")
+    families = {_CONTAINER_FAMILY[k] for k in kinds}
+    if len(families) > 1:
+        raise MediaError("Choose either M4B/M4A files or the MP3 tracks of one book, not a mix.")
+    kind = "M4B" if "M4B" in kinds else kinds.pop()
 
     tracks = [probe(p, ffprobe) for p in resolved]
     reference = tracks[0]
+    ref_album = _norm_album(reference.tags.get("album", ""))
     for t in tracks[1:]:
-        if (t.codec, t.sample_rate, t.channels) != (reference.codec, reference.sample_rate, reference.channels):
+        if (t.codec, t.sample_rate) != (reference.codec, reference.sample_rate):
             raise MediaError(f"{t.path.name} has different audio properties from {reference.path.name}.")
-        if t.tags.get("album") and reference.tags.get("album") and t.tags["album"] != reference.tags["album"]:
+        t_album = _norm_album(t.tags.get("album", ""))
+        if t_album and ref_album and t_album != ref_album:
             raise MediaError(f"{t.path.name} belongs to a different album than {reference.path.name}.")
 
     numbered = [((t.disc or 1), t.track) for t in tracks]
@@ -179,20 +210,23 @@ def inspect(paths: list[Path], ffprobe: str = "ffprobe") -> AudioSet:
         tracks.sort(key=lambda t: ((t.disc or 1), t.track))
     else:
         tracks.sort(key=lambda t: natural_key(t.path.name))
-    return AudioSet(format=kind, tracks=tracks, tags=dict(reference.tags))
+    return AudioSet(format=kind, tracks=tracks, tags=dict(tracks[0].tags))
 
 
 def book_tags(audio: AudioSet) -> dict[str, str]:
     """Trustworthy tag values mapped to release fields."""
     tags = audio.tags
-    title = tags.get("album") or (tags.get("title") if len(audio.tracks) == 1 else "")
+    raw_album = tags.get("album") or ""
+    title = _DISC_SUFFIX_RE.sub("", raw_album).strip() or raw_album or (tags.get("title") if len(audio.tracks) == 1 else "")
     year = re.match(r"((?:18|19|20)\d{2})", tags.get("date", "") or tags.get("year", ""))
+    audio_year = re.search(r"\(P\)\s*((?:18|19|20)\d{2})", tags.get("copyright", ""), re.IGNORECASE)
     return {k: v for k, v in {
         "title": title or "",
         "author": tags.get("album_artist") or tags.get("artist") or "",
         "narrator": tags.get("composer") or tags.get("narrator") or "",
         "year": year.group(1) if year else "",
-        "publisher": tags.get("publisher") or tags.get("copyright") or "",
+        "audiobookCopyright": audio_year.group(1) if audio_year else "",
+        "publisher": tags.get("publisher") or "",
         "tags": tags.get("genre") or "",
     }.items() if v}
 
@@ -207,6 +241,12 @@ def new_password() -> str:
     """Independent archive password. Plain characters only, so it fits inside the forum gate."""
     alphabet = string.ascii_letters + string.digits + "-_"
     return "".join(secrets.choice(alphabet) for _ in range(32))
+
+
+def new_poster() -> str:
+    """Per-upload opaque From header when the uploader leaves Poster blank."""
+    local = new_identifier()[:10]
+    return f"{local} <{local}@usenet.invalid>"
 
 
 def sha256(path: Path) -> str:

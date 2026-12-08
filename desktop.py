@@ -76,21 +76,29 @@ SETUP_COLUMNS = [
     [("Forum", "Get a key on the forum: your name → Settings → Security → API keys. Create a full key, not a read-only "
                "one; it starts with abook_. Publishing also needs the Uploader group, which a moderator or admin adds. "
                "That page says what your account can do.",
-      [("forum_url", "Forum address", False), ("forum_key", "API key", True), ("board", "Board", False)]),
+      [("forum_url", "Forum address", False), ("forum_key", "API key", True), ("board", "Default board", False)]),
      ("Tools", "Leave blank to use the copy that came with the app." if uploader.BUNDLED_TOOLS else "Leave blank to use the program on your PATH.",
       [("tool_ffprobe", "FFprobe", False), ("tool_7z", "7-Zip", False), ("tool_par2", "par2", False), ("tool_nyuu", "Nyuu", False)])],
-    [("Usenet server", "", [("usenet_host", "Server", False), ("usenet_port", "TLS port", False), ("usenet_user", "Username", False),
-                            ("usenet_password", "Password", True), ("usenet_connections", "Connections", False),
-                            ("group", "Newsgroup", False)]),
-     ("Index", "Optional. With a key the app checks that an index lists each release; without one, confirm it with "
-               "Verify NZB and an NZB from an index search such as Binsearch.",
+    [("Usenet server", "Leave Newsgroup as alt.binaries.mp3.abooks. Leave Poster blank for a random From header on each upload.",
+      [("usenet_host", "Server", False), ("usenet_port", "TLS port", False), ("usenet_user", "Username", False),
+       ("usenet_password", "Password", True), ("usenet_connections", "Connections", False),
+       ("group", "Newsgroup", False), ("poster", "Poster (optional)", False)]),
+     ("Index", "Binsearch is checked automatically without a key. Add an NZBIndex API key to check NZBIndex first, or "
+               "confirm any upload by hand with Verify NZB.",
       [("nzbindex_key", "NZBIndex API key", True), ("publish_after", "Publish", False)])],
 ]
 PUBLISH_CHOICES = (("upload", "As soon as the upload is confirmed"), ("index", "After an index lists the release"))
-# Three label and field pairs per row.
-SETUP_DEFAULTS = {"forum_url": uploader.FORUM_URL, "usenet_port": "563", "usenet_connections": "3", "group": "alt.binaries.audiobooks"}
-REVIEW_FIELDS = (("title", "Title"), ("author", "Author"), ("narrator", "Narrator"), ("year", "Year"), ("series", "Series"),
-                 ("seriesNumber", "Number in series"))
+SETUP_DEFAULTS = {"forum_url": uploader.FORUM_URL, "usenet_port": "563", "usenet_connections": "3", "group": uploader.DEFAULT_GROUP}
+ABRIDGED_CHOICES = (("No (Unabridged)", "No"), ("Yes (Abridged)", "Yes"), ("Not specified", ""))
+ABRIDGED_TO_LABEL = {value: label for label, value in ABRIDGED_CHOICES}
+ABRIDGED_FROM_LABEL = {label: value for label, value in ABRIDGED_CHOICES}
+# Three label and field pairs per row on Review.
+REVIEW_FIELDS = (
+    ("title", "Title"), ("author", "Author"), ("narrator", "Narrator"),
+    ("series", "Series"), ("seriesNumber", "Number"), ("year", "Year"),
+    ("audiobookCopyright", "Audio year"), ("publisher", "Publisher"), ("abridged", "Abridged"),
+    ("coverUrl", "Cover URL"), ("tags", "Genre / Tags"), ("proxyFor", "Proxy for"),
+)
 
 
 def duration_text(seconds: float) -> str:
@@ -100,6 +108,12 @@ def duration_text(seconds: float) -> str:
 
 def board_choices(boards: list[dict]) -> dict[str, str]:
     return {f"{b['name']} ({b['slug']})": b["slug"] for b in boards}
+
+
+def duplicate_label(dup: dict) -> str:
+    bits = [b for b in (dup.get("board"), dup.get("narrator") and f"Read by {dup['narrator']}", dup.get("format")) if b]
+    extra = f" · {' · '.join(bits)}" if bits else ""
+    return f"{dup.get('title')} (#{dup.get('id')}{extra})"
 
 
 def job_steps(job: dict) -> tuple[list[str], int | None]:
@@ -169,6 +183,11 @@ class App(ttk.Frame):
         self.root, self.app = root, app
         self.worker = Worker(root)
         self.review_data: dict | None = None
+        self.review_boards: dict[str, str] = {}
+        self.duplicates: dict[str, dict] = {}
+        self.dup_seq = 0
+        self.dup_timer: str | None = None
+        self.last_dup_query: tuple[str, str, str] | None = None
         self.job_id: str | None = None
         self.working_on: str | None = None  # the job a run_job call is working on
         self.status_key: tuple | None = None
@@ -180,8 +199,8 @@ class App(ttk.Frame):
         self.preview_wanted = False
         self.hold_until = 0.0  # background runs wait after a failure
         root.title("abook release uploader")
-        root.geometry(f"{t.px(1000)}x{t.px(800)}")
-        root.minsize(t.px(900), t.px(760))
+        root.geometry(f"{t.px(1080)}x{t.px(880)}")
+        root.minsize(t.px(940), t.px(780))
         root.columnconfigure(0, weight=1)
         root.rowconfigure(0, weight=1)
         self.grid(sticky="nsew")
@@ -189,7 +208,7 @@ class App(ttk.Frame):
         self.rowconfigure(2, weight=1)
 
         self.build_header()
-        self.body = ttk.Frame(self, padding=(t.px(28), t.px(18)))
+        self.body = ttk.Frame(self, padding=(t.px(28), t.px(16)))
         self.body.grid(row=2, column=0, sticky="nsew")
         self.body.columnconfigure(0, weight=1)
         self.body.rowconfigure(0, weight=1)
@@ -203,8 +222,15 @@ class App(ttk.Frame):
 
         self.screens = {"Setup": self.build_setup(), "New release": self.build_new(), "Review": self.build_review(), "Jobs": self.build_job()}
         self.root.bind("<Return>", self.on_return)
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.after(1000, self.tick)
         self.start_screen()
+
+    def on_close(self):
+        try:
+            self.app.store.close()
+        finally:
+            self.root.destroy()
 
     # helpers
 
@@ -239,15 +265,15 @@ class App(ttk.Frame):
         """Screen title and the muted line under it, in rows 0 and 1."""
         t = self.theme
         ttk.Label(frame, text=title, style="Title.TLabel").grid(row=0, column=0, columnspan=span, sticky="w")
-        label = ttk.Label(frame, text=note, style="Muted.TLabel", wraplength=t.px(860), justify="left")
-        label.grid(row=1, column=0, columnspan=span, sticky="w", pady=(t.px(2), t.px(12)))
+        label = ttk.Label(frame, text=note, style="Muted.TLabel", wraplength=t.px(920), justify="left")
+        label.grid(row=1, column=0, columnspan=span, sticky="w", pady=(t.px(2), t.px(10)))
         return label
 
-    def section(self, parent, row: int, text: str, span: int = 2, top: int = 12) -> None:
+    def section(self, parent, row: int, text: str, span: int = 2, top: int = 10) -> None:
         """The forum's ruled section head: a short rule, the title, then a rule to the edge."""
         t = self.theme
         head = ttk.Frame(parent)
-        head.grid(row=row, column=0, columnspan=span, sticky="ew", pady=(t.px(top), t.px(6)))
+        head.grid(row=row, column=0, columnspan=span, sticky="ew", pady=(t.px(top), t.px(5)))
         head.columnconfigure(2, weight=1)
         t.rule(head, width=t.px(14)).grid(row=0, column=0)
         ttk.Label(head, text=text, style="Head.TLabel").grid(row=0, column=1, padx=t.px(8))
@@ -259,7 +285,7 @@ class App(ttk.Frame):
         box = tk.Frame(parent, background=C["paper2"], highlightthickness=1, highlightbackground=C["rule"], highlightcolor=C["rule"])
         bar = tk.Frame(box, width=t.px(3), background=C["signal"])
         bar.pack(side="left", fill="y")
-        label = ttk.Label(box, text="", style="Panel.TLabel", wraplength=t.px(820), justify="left", padding=(t.px(14), t.px(10)))
+        label = ttk.Label(box, text="", style="Panel.TLabel", wraplength=t.px(860), justify="left", padding=(t.px(14), t.px(9)))
         label.pack(side="left", fill="x", expand=True)
         box.bar = bar
         return box, label
@@ -311,7 +337,7 @@ class App(ttk.Frame):
 
     def labelled(self, parent, row, text, widget, column=0):
         t = self.theme
-        ttk.Label(parent, text=text).grid(row=row, column=column, sticky="w", padx=(t.px(24) if column else 0, t.px(12)), pady=t.px(3))
+        ttk.Label(parent, text=text).grid(row=row, column=column, sticky="w", padx=(t.px(18) if column else 0, t.px(10)), pady=t.px(3))
         widget.grid(row=row, column=column + 1, sticky="ew", pady=t.px(3))
         if isinstance(widget, ttk.Entry):
             for sequence in ("<Key>", "<<ComboboxSelected>>"):
@@ -335,10 +361,10 @@ class App(ttk.Frame):
             box.columnconfigure(1, weight=1)
             row = 0
             for title, note, fields in sections:
-                self.section(box, row, title, top=0 if row == 0 else 16)
+                self.section(box, row, title, top=0 if row == 0 else 14)
                 row += 1
                 if note:
-                    ttk.Label(box, text=note, style="Muted.TLabel", wraplength=t.px(380), justify="left").grid(
+                    ttk.Label(box, text=note, style="Muted.TLabel", wraplength=t.px(420), justify="left").grid(
                         row=row, column=0, columnspan=2, sticky="w", pady=(0, t.px(4)))
                     row += 1
                 for key, label, secret in fields:
@@ -358,9 +384,9 @@ class App(ttk.Frame):
                         self.setup_vars[key] = var
                     row += 1
         footer = ttk.Frame(frame)
-        footer.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(t.px(22), 0))
+        footer.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(t.px(20), 0))
         footer.columnconfigure(0, weight=1)
-        self.setup_result = ttk.Label(footer, text="", style="Muted.TLabel", wraplength=t.px(640), justify="left")
+        self.setup_result = ttk.Label(footer, text="", style="Muted.TLabel", wraplength=t.px(680), justify="left")
         self.setup_result.grid(row=0, column=0, sticky="w")
         ttk.Button(footer, text="Test and save", style="Primary.TButton", command=self.save_setup).grid(row=0, column=1, sticky="e")
         return frame
@@ -393,13 +419,24 @@ class App(ttk.Frame):
             var.set("")
         self.boards = board_choices(result["boards"])
         self.board_box.configure(values=list(self.boards))
+        saved_slug = self.app.store.setting("board")
+        for label, slug in self.boards.items():
+            if slug == saved_slug:
+                self.board_var.set(label)
+                break
         tools = ", ".join(f"{k} {v or 'missing'}" for k, v in result["tools"].items())
-        self.setup_result.configure(text=f"Usenet: {result['greeting']}\nTools: {tools}")
+        lines = [f"Usenet: {result['greeting']}", f"Tools: {tools}"]
+        if warning := result.get("groupWarning"):
+            lines.append(f"Warning: {warning}")
+        self.setup_result.configure(text="\n".join(lines))
         if not result["boards"]:
             self.say("This forum account has no boards open to publishing. Ask a moderator or admin for publishing access.", "error")
-        elif self.app.store.setting("board") not in self.boards.values():
+        elif saved_slug not in self.boards.values():
             self.board_box.focus_set()
-            self.say("Choose a forum board, then press Test and save again.")
+            self.say("Choose a default forum board, then press Test and save again.")
+        elif warning:
+            self.setup_entries["group"].focus_set()
+            self.say(warning + " Change Newsgroup and press Test and save again.", "error")
         else:
             self.say("Setup complete.", "ok")
             self.show("New release")
@@ -411,7 +448,7 @@ class App(ttk.Frame):
         frame = ttk.Frame(self.body)
         frame.columnconfigure(1, weight=1)
         frame.rowconfigure(3, weight=1)
-        self.heading(frame, "New release", "Enter the book title and choose its audio: one M4B, or every MP3 track of one book. "
+        self.heading(frame, "New release", "Enter the book title and choose its audio: M4B/M4A file(s), or every MP3 track of one book. "
                                            "To queue several books, add a folder that holds one subfolder per book.")
         self.title_var = tk.StringVar()
         self.title_entry = self.labelled(frame, 2, "Book title", ttk.Entry(frame, textvariable=self.title_var))
@@ -514,11 +551,12 @@ class App(ttk.Frame):
         self.summary = self.heading(frame, "Review the release", span=1)
         self.section(frame, 2, "Matching editions", span=1, top=0)
         self.editions = ttk.Treeview(frame, columns=("author", "narrator", "year", "source"), height=3, selectmode="browse")
-        for column, text, width in (("#0", "Edition", 260), ("author", "Author", 150), ("narrator", "Narrator", 150), ("year", "Year", 64), ("source", "Source", 110)):
+        for column, text, width in (("#0", "Edition", 260), ("author", "Author", 160), ("narrator", "Narrator", 160), ("year", "Year", 64), ("source", "Source", 110)):
             self.editions.heading(column, text=text, anchor="w")
             self.editions.column(column, width=t.px(width), stretch=column == "#0")
         self.editions.grid(row=3, column=0, sticky="nsew")
         self.editions.bind("<<TreeviewSelect>>", lambda _e: self.apply_edition())
+
         self.section(frame, 4, "Book details", span=1)
         form = ttk.Frame(frame)
         form.grid(row=5, column=0, sticky="ew")
@@ -527,32 +565,62 @@ class App(ttk.Frame):
         self.field_vars, self.field_entries = {}, {}
         for i, (key, label) in enumerate(REVIEW_FIELDS):
             var = tk.StringVar()
-            self.field_entries[key] = self.labelled(form, i // 3, label, ttk.Entry(form, textvariable=var, width=12), column=(i % 3) * 2)
+            if key == "abridged":
+                widget = ttk.Combobox(form, textvariable=var, values=[lbl for lbl, _ in ABRIDGED_CHOICES], state="readonly", width=14)
+            else:
+                widget = ttk.Entry(form, textvariable=var, width=12)
+            self.field_entries[key] = self.labelled(form, i // 3, label, widget, column=(i % 3) * 2)
             self.field_vars[key] = var
-        ttk.Label(form, text="Description").grid(row=2, column=0, sticky="nw", padx=(0, t.px(12)), pady=(t.px(9), t.px(3)))
+            if key in ("title", "author", "series"):
+                widget.bind("<KeyRelease>", lambda _e: self.schedule_dup_check(), add="+")
+        desc_row = (len(REVIEW_FIELDS) + 2) // 3
+        ttk.Label(form, text="Description").grid(row=desc_row, column=0, sticky="nw", padx=(0, t.px(10)), pady=(t.px(7), t.px(3)))
         self.description = tk.Text(form, height=3, wrap="word", undo=True)
         t.text(self.description, field=True)
-        self.description.grid(row=2, column=1, columnspan=5, sticky="ew", pady=t.px(3))
+        self.description.grid(row=desc_row, column=1, columnspan=5, sticky="ew", pady=t.px(3))
         # Tab moves on as in the other fields; Return adds a line here instead of publishing (see on_return).
         self.description.bind("<Tab>", lambda e: (e.widget.tk_focusNext().focus_set(), "break")[1])
-        self.section(frame, 6, "Where to post", span=1)
+        notes_row = desc_row + 1
+        self.notes_var = tk.StringVar()
+        ttk.Label(form, text="Notes").grid(row=notes_row, column=0, sticky="w", padx=(0, t.px(10)), pady=t.px(3))
+        self.notes_entry = ttk.Entry(form, textvariable=self.notes_var)
+        self.notes_entry.grid(row=notes_row, column=1, columnspan=5, sticky="ew", pady=t.px(3))
+
+        self.dup_panel, self.dup_notice = self.panel(frame)
+        self.dup_panel.bar.configure(background=C["error"])
+        self.dup_panel.grid(row=6, column=0, sticky="ew", pady=(t.px(8), 0))
+        self.dup_panel.grid_remove()
+
+        self.section(frame, 7, "Where to post", span=1)
         self.target_var = tk.StringVar(value="thread")
         target = ttk.Frame(frame)
-        target.grid(row=7, column=0, sticky="ew")
-        ttk.Radiobutton(target, text="Start a new release thread", variable=self.target_var, value="thread", command=self.update_preview).pack(anchor="w")
+        target.grid(row=8, column=0, sticky="ew")
+        thread_row = ttk.Frame(target)
+        thread_row.pack(fill="x", pady=(0, t.px(4)))
+        ttk.Radiobutton(thread_row, text="Start a new release thread on", variable=self.target_var, value="thread", command=self.update_preview).pack(side="left")
+        self.review_board_var = tk.StringVar()
+        self.review_board_box = ttk.Combobox(thread_row, textvariable=self.review_board_var, state="readonly", width=36)
+        self.review_board_box.pack(side="left", padx=(t.px(10), 0))
+        self.review_board_box.bind("<<ComboboxSelected>>", lambda _e: (self.target_var.set("thread"), self.update_preview()))
+
         reply = ttk.Frame(target)
         reply.pack(fill="x")
         self.reply_button = ttk.Radiobutton(reply, text="Add a reply to", variable=self.target_var, value="reply", command=self.update_preview)
         self.reply_button.pack(side="left")
         self.duplicate_var = tk.StringVar()
         self.duplicate_box = ttk.Combobox(reply, textvariable=self.duplicate_var, state="readonly")
-        self.duplicate_box.pack(side="left", fill="x", expand=True, padx=(t.px(10), 0))
+        self.duplicate_box.pack(side="left", fill="x", expand=True, padx=(t.px(10), t.px(8)))
         self.duplicate_box.bind("<<ComboboxSelected>>", lambda _e: (self.target_var.set("reply"), self.update_preview()))
+        self.open_dup_button = ttk.Button(reply, text="Open thread", command=self.open_selected_duplicate)
+        self.open_dup_button.pack(side="left")
+        self.open_dup_button.state(["disabled"])
+
         preview, self.subject = self.panel(frame)
-        preview.grid(row=8, column=0, sticky="ew", pady=t.px(14))
+        preview.grid(row=9, column=0, sticky="ew", pady=t.px(10))
         actions = ttk.Frame(frame)
-        actions.grid(row=9, column=0, sticky="ew")
+        actions.grid(row=10, column=0, sticky="ew")
         ttk.Button(actions, text="Check post", command=self.update_preview).pack(side="left")
+        ttk.Button(actions, text="Check duplicates", command=self.check_duplicates_now).pack(side="left", padx=(t.px(8), 0))
         self.review_buttons = ttk.Frame(actions)
         self.review_buttons.pack(side="right")
         self.confirm_button = ttk.Button(self.review_buttons, text="Upload and publish", style="Primary.TButton", command=self.confirm)
@@ -580,11 +648,94 @@ class App(ttk.Frame):
     def review_primary(self):
         self.confirm(start=not self.batch)
 
+    def render_duplicates(self, duplicates: list[dict]):
+        if self.review_data is not None:
+            self.review_data["duplicates"] = duplicates
+        selected_id = None
+        if cur := self.duplicates.get(self.duplicate_var.get()):
+            selected_id = cur.get("id")
+        self.duplicates = {duplicate_label(d): d for d in duplicates}
+        labels = list(self.duplicates)
+        self.duplicate_box.configure(values=labels)
+        if selected_id:
+            keep = next((lbl for lbl, d in self.duplicates.items() if d.get("id") == selected_id), "")
+            self.duplicate_var.set(keep)
+        elif labels:
+            self.duplicate_var.set(labels[0])
+        else:
+            self.duplicate_var.set("")
+            if self.target_var.get() == "reply":
+                self.target_var.set("thread")
+        state = ["!disabled"] if labels else ["disabled"]
+        self.reply_button.state(state)
+        self.duplicate_box.state(state)
+        self.open_dup_button.state(state)
+        if duplicates:
+            top = duplicates[:3]
+            lines = [f"Already on abook.link? {len(duplicates)} likely match(es) found — open to compare narrator/quality, or reply to the existing thread:"]
+            lines += [f"• {duplicate_label(d)}" for d in top]
+            if len(duplicates) > 3:
+                lines.append(f"  … and {len(duplicates) - 3} more in the Reply dropdown below.")
+            self.dup_notice.configure(text="\n".join(lines))
+            self.dup_panel.grid()
+        else:
+            self.dup_panel.grid_remove()
+
+    def open_selected_duplicate(self):
+        dup = self.duplicates.get(self.duplicate_var.get()) or (next(iter(self.duplicates.values())) if self.duplicates else None)
+        if dup and dup.get("url"):
+            webbrowser.open(dup["url"])
+
+    def schedule_dup_check(self):
+        if self.dup_timer:
+            self.root.after_cancel(self.dup_timer)
+        self.dup_timer = self.root.after(750, self._run_scheduled_dup_check)
+
+    def _run_scheduled_dup_check(self):
+        self.dup_timer = None
+        if self.current == "Review" and self.review_data:
+            self.check_duplicates_now(silent=True)
+
+    def check_duplicates_now(self, silent: bool = False):
+        if not self.review_data:
+            return
+        title = self.field_vars["title"].get().strip()
+        author = self.field_vars["author"].get().strip()
+        series = self.field_vars["series"].get().strip()
+        key = (title, author, series)
+        if len(title) < 3 and len(author) < 3:
+            return
+        if silent and key == self.last_dup_query:
+            return
+        self.last_dup_query = key
+        seq = self.dup_seq = self.dup_seq + 1
+        if not silent:
+            self.say("Checking the forum catalogue for duplicates…", "busy")
+
+        def done(dups):
+            if seq != self.dup_seq or not self.review_data:
+                return
+            self.render_duplicates(dups)
+            if not silent:
+                if dups:
+                    self.say(f"Found {len(dups)} possible duplicate(s) on abook.link.", "info")
+                else:
+                    self.say("No existing releases matched on abook.link.", "ok")
+
+        def failed(error):
+            if seq == self.dup_seq and not silent:
+                self.fail(error)
+
+        self.worker.run(self.app.find_duplicates, title, author, series, done=done, failed=failed)
+
     def review_done(self, review):
         self.review_data = review
+        self.last_dup_query = None
         audio = review["audio"]
+        chapters = review["measured"].get("chapters")
+        chap_text = f" · {chapters} chapters" if chapters else ""
         place = f"Book {self.batch_total - len(self.batch)} of {self.batch_total} · " if self.batch_total else ""
-        self.summary.configure(text=f"{place}{audio['format']} · {audio['tracks']} file(s) · {duration_text(audio['duration'])} · "
+        self.summary.configure(text=f"{place}{audio['format']} · {audio['tracks']} file(s){chap_text} · {duration_text(audio['duration'])} · "
                                     f"{media.human_size(audio['size'])}")
         self.editions.delete(*self.editions.get_children())
         self.editions.insert("", "end", iid="none", text="None of these (use file tags and my entries)")
@@ -592,13 +743,14 @@ class App(ttk.Frame):
             self.editions.insert("", "end", iid=str(i), text=s.get("title", ""), values=(s.get("author", ""), s.get("narrator", ""), s.get("year", ""), s.get("source", "")))
         choice = "0" if len(review["suggestions"]) == 1 else "none"
         self.editions.selection_set(choice)
-        self.duplicates = {f"{d.get('title')} (#{d.get('id')})": d["id"] for d in review["duplicates"]}
-        self.duplicate_box.configure(values=list(self.duplicates))
-        self.duplicate_var.set("")
-        replies = ["!disabled"] if review["duplicates"] else ["disabled"]
-        self.reply_button.state(replies)
-        self.duplicate_box.state(replies)
+        self.review_boards = board_choices(review.get("boards") or [])
+        self.review_board_box.configure(values=list(self.review_boards))
+        default_slug = self.app.store.setting("board")
+        default_label = next((lbl for lbl, slug in self.review_boards.items() if slug == default_slug), next(iter(self.review_boards), ""))
+        self.review_board_var.set(default_label)
         self.target_var.set("thread")
+        self.render_duplicates(review["duplicates"])
+        self.notes_var.set("")
         self.update_review_buttons()
         self.show("Review")
         self.apply_edition()
@@ -620,22 +772,34 @@ class App(ttk.Frame):
         index = self.chosen_index()
         chosen = self.review_data["suggestions"][index] if index >= 0 else {}
         for key, var in self.field_vars.items():
-            var.set(fields.get(key) or str(chosen.get(key) or ""))
+            raw = fields.get(key) or str(chosen.get(key) or "")
+            if key == "abridged":
+                var.set(ABRIDGED_TO_LABEL.get(raw, ABRIDGED_TO_LABEL["No"]))
+            else:
+                var.set(raw)
         self.description.delete("1.0", "end")
         self.description.insert("1.0", fields.get("description") or str(chosen.get("description") or ""))
         conflicts = uploader.Uploader.conflicts(fields, chosen)
         if conflicts:
             self.say("The file tags disagree with this edition for: " + ", ".join(conflicts) + ". The file tags are kept; edit them if needed.")
         self.update_preview()
+        if index >= 0:
+            self.check_duplicates_now(silent=True)
 
     def fields(self):
-        manual = {k: v.get().strip() for k, v in self.field_vars.items()}
+        manual = {}
+        for key, var in self.field_vars.items():
+            val = var.get().strip()
+            manual[key] = ABRIDGED_FROM_LABEL.get(val, "") if key == "abridged" else val
         manual["description"] = self.description.get("1.0", "end").strip()
-        discussion = self.duplicates.get(self.duplicate_var.get()) if self.target_var.get() == "reply" else None
+        manual["notes"] = self.notes_var.get().strip()
+        dup = self.duplicates.get(self.duplicate_var.get()) if self.target_var.get() == "reply" else None
+        discussion = dup["id"] if dup else None
         if self.target_var.get() == "reply" and not discussion:
             raise uploader.UploaderError("Choose the existing release to reply to.")
+        board = self.review_boards.get(self.review_board_var.get()) or self.app.store.setting("board")
         accept = bool(self.review_data["duplicates"]) and not discussion
-        return self.app.compose_fields(self.review_data, manual, self.chosen_index(), accept, discussion), discussion
+        return self.app.compose_fields(self.review_data, manual, self.chosen_index(), accept, discussion), discussion, board
 
     def field_error(self, error: uploader.UploaderError) -> None:
         self.fail(error, self.field_entries["author"] if "author" in str(error).lower() else self.duplicate_box)
@@ -650,12 +814,12 @@ class App(ttk.Frame):
             return
         self.preview_wanted = False
         try:
-            fields, discussion = self.fields()
+            fields, discussion, board = self.fields()
         except uploader.UploaderError as exc:
             self.field_error(exc)
             return
         self.subject.configure(text="Checking the forum post…")
-        self.worker.run(self.app.preview, self.review_data, fields, discussion,
+        self.worker.run(self.app.preview, self.review_data, fields, discussion, board,
                         done=lambda r: self.subject.configure(text=f"Subject: {r['subject']}\nDestination: {self.destination_text(r['destination'])}"),
                         failed=self.fail)
 
@@ -670,10 +834,19 @@ class App(ttk.Frame):
         if not self.review_data or self.creating:
             return
         try:
-            fields, discussion = self.fields()
+            fields, discussion, board = self.fields()
         except uploader.UploaderError as exc:
             self.field_error(exc)
             return
+        dups = self.review_data.get("duplicates") or []
+        if dups and not discussion:
+            listing = "\n".join(f"• {duplicate_label(d)}" for d in dups[:4])
+            if not messagebox.askyesno(
+                "Possible duplicate on abook.link",
+                f"This book may already be on the forum:\n\n{listing}\n\n"
+                "Start a new release thread anyway? Choose No to inspect or reply to the existing thread instead.",
+            ):
+                return
         self.creating = True
         self.say("Preparing the job…", "busy")
 
@@ -694,7 +867,7 @@ class App(ttk.Frame):
             self.creating = False
             self.fail(error)
 
-        self.worker.run(self.app.create_job, self.review_data, fields, discussion, done=created, failed=failed)
+        self.worker.run(self.app.create_job, self.review_data, fields, discussion, board, done=created, failed=failed)
 
     # Jobs
 
@@ -719,7 +892,7 @@ class App(ttk.Frame):
         self.job_list.grid(row=0, column=0, sticky="ew")
         self.scrolled(box, self.job_list)
         self.job_list.bind("<<TreeviewSelect>>", self.select_job)
-        self.job_title = ttk.Label(frame, text="", style="Strong.TLabel", wraplength=t.px(880), justify="left")
+        self.job_title = ttk.Label(frame, text="", style="Strong.TLabel", wraplength=t.px(920), justify="left")
         self.job_title.grid(row=2, column=0, sticky="w", pady=(t.px(16), 0))
         steps = ttk.Frame(frame)
         steps.grid(row=3, column=0, sticky="ew", pady=(t.px(12), t.px(14)))
@@ -872,6 +1045,7 @@ class App(ttk.Frame):
             add("Remove from queue", self.remove_job)
         if state in ("waiting_index", "paused", "upload_uncertain") or uploader.index_pending(job):
             add("Check again", lambda: self.run_job(lambda j: self.app.resume(j, recheck=True)))
+            add("Open on Binsearch", self.open_binsearch, worker=False)
             add("Verify NZB…", self.verify_nzb)
         if state == "upload_uncertain":
             add("Upload again…", self.upload_again)
@@ -883,6 +1057,14 @@ class App(ttk.Frame):
             add("Open forum post", lambda: webbrowser.open(receipt["url"]), side="right", primary=True, worker=False)
         if state in DONE_STATES or state == "error":
             add("New release", lambda: self.show("New release"), side="right", worker=False)
+
+    def open_binsearch(self):
+        if not self.job_id:
+            return
+        try:
+            webbrowser.open(self.app.binsearch_url(self.job_id))
+        except uploader.UploaderError as exc:
+            self.fail(exc)
 
     def run_job(self, fn):
         self.say("Working…", "busy")

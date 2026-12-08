@@ -2,6 +2,7 @@
 """abook release uploader: headless job runner.
 
     uploader.py setup
+    uploader.py check-dupes --title "Book" [--author "Author"] [--series "Series"]
     uploader.py prepare --title "Book" --file book.m4b | prepare-folder PARENT
     uploader.py start JOB_ID | resume JOB_ID | status JOB_ID | run-queue
     uploader.py check-nzb JOB_ID PATH [--from-index]
@@ -18,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import difflib
 import getpass
 import json
 import os
@@ -44,6 +46,8 @@ NYUU_VERSION = "0.4.2"
 # A packaged build carries FFprobe, 7-Zip, par2 and Nyuu in a folder next to its executable.
 BUNDLED_TOOLS = Path(sys.executable).parent / "tools" if getattr(sys, "frozen", False) else None
 FORUM_URL = "https://abook.link"
+DEFAULT_GROUP = "alt.binaries.mp3.abooks"
+OLD_WRONG_GROUP = "alt.binaries.audiobooks"
 KEY_PREFIX = "abook_"  # DeveloperAccess::TOKEN_PREFIX on the forum
 KEY_HELP = "Create one on the forum under your avatar > Settings > Security > API keys, as a full key rather than read-only."
 INDEX_GIVE_UP_DAYS = 14
@@ -59,6 +63,14 @@ CHECK_STATES = ("waiting_index", "publishing", *DONE_STATES)
 SECRET_SETTINGS = ("forum_key", "usenet_password", "nzbindex_key")
 # 7-Zip's banner: "7-Zip 24.09" (Windows), "7-Zip (a) 24.09" (7za), "7-Zip (z) 22.01" (Debian's 7zz), "7-Zip [64] 16.02" (p7zip).
 SEVEN_ZIP_BANNER = r"7-Zip (?:[(\[][^)\]]*[)\]] )?(\d+\.\d+)"
+EDITION_FIELDS = ("author", "narrator", "series", "seriesNumber", "year", "audiobookCopyright",
+                  "publisher", "abridged", "tags", "description", "coverUrl")
+_STOPWORDS = frozenset({"the", "a", "an", "of", "and", "or", "in", "on", "to", "for", "with", "by", "from",
+                        "book", "novel", "vol", "volume", "unabridged", "abridged", "audiobook"})
+_PREFIX_NUM_RE = re.compile(r"^\s*(?:(?:book|vol\.?|volume)\s*)?\d+(?:\.\d+)?\s*(?:-|\.|_)\s+", re.IGNORECASE)
+_TRAILING_TAG_RE = re.compile(r"\s*(?:\[[^\]]*\]|\((?:\d{4}|unabridged|abridged|m4b|mp3|audiobook|narrated[^)]*|read by[^)]*)\))\s*$",
+                              re.IGNORECASE)
+_NAME_SUFFIX_RE = re.compile(r"\b(?:jr|sr|ii|iii|iv|phd|md)\.?$", re.IGNORECASE)
 
 
 class UploaderError(Exception):
@@ -210,6 +222,10 @@ class Store:
         self.lock = threading.Lock()
         self.db.executescript(SCHEMA)
 
+    def close(self) -> None:
+        with self.lock:
+            self.db.close()
+
     def execute(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
         with self.lock:
             return self.db.execute(sql, params).fetchall()
@@ -225,7 +241,7 @@ class Store:
         job_id = uuid.uuid4().hex[:12]
         t = now()
         self.execute("INSERT INTO jobs (id, state, title, data, created_at, updated_at) VALUES (?, 'draft', ?, ?, ?, ?)",
-                        (job_id, title, json.dumps(data), t, t))
+                     (job_id, title, json.dumps(data), t, t))
         self.event(job_id, "draft", "created")
         return job_id
 
@@ -242,7 +258,7 @@ class Store:
         job["reason"] = reason
         job["next_check_at"] = next_check_at
         self.execute("UPDATE jobs SET state = ?, reason = ?, data = ?, updated_at = ?, next_check_at = ? WHERE id = ?",
-                        (job["state"], reason, json.dumps(job["data"]), now(), next_check_at, job["id"]))
+                     (job["state"], reason, json.dumps(job["data"]), now(), next_check_at, job["id"]))
         if state:
             self.event(job["id"], state, reason)
         return job
@@ -292,6 +308,116 @@ def runner_lock(root: Path):
         handle.close()
 
 
+# Duplicate matching helpers ------------------------------------------------
+
+def _fold(text: str) -> str:
+    # Collapse spaced initials like "J. R. R." into "jrr" before punctuation folding.
+    collapsed = re.sub(r"\b(?:[A-Za-z]\.\s*){2,}", lambda m: re.sub(r"[^A-Za-z]", "", m.group(0)) + " ", text)
+    return re.sub(r"[^a-z0-9]+", " ", collapsed.casefold()).strip()
+
+
+def _tokens(text: str) -> list[str]:
+    words = [w for w in _fold(text).split() if w and w not in _STOPWORDS and len(w) > 1]
+    return list(dict.fromkeys(words))
+
+
+def clean_title_queries(title: str) -> tuple[str, str]:
+    """Strip folder noise/subtitles to get (cleaned_title, core_title) for high-recall catalogue searches."""
+    s = title.strip()
+    s = _PREFIX_NUM_RE.sub("", s).strip()
+    while True:
+        updated = _TRAILING_TAG_RE.sub("", s).strip()
+        if updated == s:
+            break
+        s = updated
+    cleaned = re.sub(r"\s+", " ", s).strip(" -_")
+    core = cleaned
+    for sep in (":", " - "):
+        if sep in core:
+            left = core.split(sep, 1)[0].strip()
+            if len(left) >= 5 or len(_tokens(left)) >= 2:
+                core = left
+                break
+    core_no_article = re.sub(r"^(?:the|a|an)\s+", "", core, flags=re.IGNORECASE).strip()
+    if len(core_no_article) >= 4:
+        core = core_no_article
+    return cleaned or title.strip(), core or cleaned or title.strip()
+
+
+def author_surname(author: str) -> str:
+    """Extract the primary author's surname for broad catalogue recall."""
+    raw = author.strip()
+    if not raw:
+        return ""
+    if "," in raw:
+        first, _rest = raw.split(",", 1)
+        parts = first.strip().split()
+        # "Sanderson, Brandon" -> "Sanderson"; "Brandon Sanderson, Co-Author" -> "Sanderson"
+        primary = first.strip() if len(parts) == 1 else first.strip()
+    else:
+        primary = re.split(r"\s+(?:&|and)\s+", raw, maxsplit=1, flags=re.IGNORECASE)[0].strip()
+    primary = _NAME_SUFFIX_RE.sub("", primary).strip(" ,.")
+    words = [w.strip(".") for w in primary.split() if w.strip(".")]
+    return words[-1] if words else ""
+
+
+def _title_similarity(query_title: str, candidate_title: str, candidate_subject: str) -> float:
+    nq = _fold(query_title)
+    nc = _fold(candidate_title)
+    ns = _fold(candidate_subject)
+    if not nq:
+        return 0.0
+    if nq == nc:
+        return 1.0
+    best = difflib.SequenceMatcher(None, nq, nc).ratio() if nc else 0.0
+    if len(nq) >= 4 and (nq in nc or nq in ns):
+        best = max(best, 0.9)
+    elif nc and len(nc) >= 4 and nc in nq:
+        best = max(best, 0.85)
+    qt = _tokens(query_title)
+    ct = _tokens(candidate_title)
+    st = _tokens(candidate_subject)
+    if qt:
+        for pool in (ct, st):
+            if not pool:
+                continue
+            common = len(set(qt) & set(pool))
+            if common:
+                recall = common / len(set(qt))
+                jaccard = common / len(set(qt) | set(pool))
+                best = max(best, 0.65 * recall + 0.35 * jaccard)
+    return best
+
+
+def _author_similarity(query_author: str, candidate_author: str, candidate_subject: str) -> float:
+    if not query_author.strip():
+        return 1.0
+    surname = _fold(author_surname(query_author))
+    ca = _fold(candidate_author)
+    cs = _fold(candidate_subject)
+    if surname and len(surname) >= 3 and (surname in ca.split() or surname in cs.split()):
+        return 1.0
+    qa = _fold(query_author)
+    if not qa:
+        return 1.0
+    if ca:
+        if qa == ca or qa in ca or ca in qa:
+            return 0.95
+        qt, ct = set(_tokens(qa)), set(_tokens(ca))
+        if qt and ct and (qt & ct):
+            return max(difflib.SequenceMatcher(None, qa, ca).ratio(), len(qt & ct) / min(len(qt), len(ct)))
+        return difflib.SequenceMatcher(None, qa, ca).ratio()
+    return 0.7 if surname and surname in cs else 0.0
+
+
+def _append_fresh_note(release: dict) -> dict:
+    updated = dict(release)
+    existing = (updated.get("notes") or "").strip()
+    if FRESH_NOTE not in existing:
+        updated["notes"] = f"{existing}\n\n{FRESH_NOTE}" if existing else FRESH_NOTE
+    return updated
+
+
 # The workflow --------------------------------------------------------------
 
 class Uploader:
@@ -300,6 +426,7 @@ class Uploader:
     def __init__(self, store: Store, vault: Vault, forum: Forum | None = None, index=None, out=print):
         self.store, self.vault, self.out = store, vault, out
         self._forum, self._index = forum, index
+        self._indexes: list | None = None
         self.current: usenet.NyuuProcess | None = None
         self.active_job: str | None = None  # the job run_queue is advancing
 
@@ -313,11 +440,18 @@ class Uploader:
             self._forum = Forum(base, self.vault.require("forum_key", "forum API key"))
         return self._forum
 
-    def index(self):
-        if self._index is None:
+    def indexes(self) -> list:
+        """Ordered index clients used for background verification and reconciliation."""
+        if self._index is not None:
+            return [self._index] if self._index else []
+        if self._indexes is None:
             key = self.vault.get("nzbindex_key")
-            self._index = usenet.NzbIndex(key) if key else False
-        return self._index or None
+            self._indexes = ([usenet.NzbIndex(key)] if key else []) + [usenet.Binsearch()]
+        return self._indexes
+
+    def index(self):
+        clients = self.indexes()
+        return clients[0] if clients else None
 
     def server(self) -> usenet.Server:
         s = self.store.setting
@@ -375,7 +509,9 @@ class Uploader:
         for key, value in secrets.items():
             if key in SECRET_SETTINGS and value:
                 self.vault.set(key, value)
-        self._forum = self._index = None
+        self._forum = self._indexes = None
+        if self._index is not None:
+            self._index = None
 
     def test_setup(self) -> dict:
         """Check the Usenet server greeting, then the forum account and tools."""
@@ -384,23 +520,110 @@ class Uploader:
         result = {"greeting": greeting, "boards": caps.get("boards", []), "account": caps.get("accountId"), "tools": self.check_tools()}
         if self.store.setting("board") in [b["slug"] for b in result["boards"]]:
             result.update(self.preflight())
+        if self.store.setting("group") == OLD_WRONG_GROUP:
+            result["groupWarning"] = f"abook.link uses {DEFAULT_GROUP}, not {OLD_WRONG_GROUP}."
         return result
 
     def preview(self, review: dict, fields: dict, discussion: str | None = None, board: str | None = None) -> dict:
         """Dry-run the forum post with placeholder protected values. Nothing is saved."""
         destination = {"discussionId": discussion} if discussion else {"boardSlug": board or self.store.setting("board")}
         release = {k: v for k, v in fields.items() if isinstance(v, str) and v}
+        release["compressedWith"] = "7-Zip"
+        if (self.store.setting("publish_after") or "upload") == "upload":
+            release = _append_fresh_note(release)
         return self.forum().ok(self.forum().request("POST", "/releases/validate", body={
-            "destination": destination, "release": {**release, "compressedWith": "7-Zip", "searchString": media.new_identifier(),
+            "destination": destination, "release": {**release, "searchString": media.new_identifier(),
                                                     "password": media.new_password()}}), "Checking the forum post")
+
+    def binsearch_url(self, job_id: str) -> str:
+        """Direct Binsearch search URL for an existing job's upload token and group."""
+        job = self.store.get(job_id)
+        return usenet.binsearch_url(self._secret(job, "search"), job["data"]["group"])
+
+    # duplicate checking
+
+    def find_duplicates(self, title: str, author: str = "", series: str = "", *,
+                        seed: list[dict] | None = None, limit: int = 8) -> list[dict]:
+        """High-recall local duplicate check using /api/abook/v1/books plus any /metadata/search seed hits."""
+        forum = self.forum()
+        base_url = getattr(forum, "base", FORUM_URL).rstrip("/")
+        cleaned, core = clean_title_queries(title)
+        surname = author_surname(author)
+
+        merged: dict[str, dict] = {}
+        for d in seed or ():
+            if not isinstance(d, dict) or not d.get("id"):
+                continue
+            did = str(d["id"])
+            slug = str(d.get("slug") or did)
+            board = d.get("board")
+            board_name = board.get("name", "") if isinstance(board, dict) else str(board or "")
+            merged[did] = {
+                "id": did,
+                "title": str(d.get("title") or ""),
+                "url": str(d.get("url") or f"{base_url}/d/{slug}"),
+                "board": board_name,
+                "narrator": str(d.get("narrator") or ""),
+                "format": str(d.get("format") or ""),
+                "year": str(d.get("year") or ""),
+                "score": 0.92,
+            }
+
+        queries: list[dict[str, str]] = []
+        if len(core) >= 3:
+            queries.append({"title": core[:120], "limit": "50"})
+        if len(surname) >= 3:
+            queries.append({"author": surname[:120], "limit": "50"})
+        if series.strip() and len(series.strip()) >= 3:
+            queries.append({"series": series.strip()[:120], "limit": "50"})
+
+        candidates: dict[str, dict] = {}
+        for query in queries:
+            resp = forum.request("GET", "/books", query=query)
+            if resp.status != 200:
+                continue
+            for item in resp.body.get("items") or []:
+                if isinstance(item, dict) and item.get("id"):
+                    candidates[str(item["id"])] = item
+
+        for did, item in candidates.items():
+            book = item.get("book") if isinstance(item.get("book"), dict) else {}
+            subject = str(item.get("subject") or "")
+            cand_title = str(book.get("title") or subject)
+            cand_author = str(book.get("author") or "")
+            t_sim = max(_title_similarity(cleaned, cand_title, subject), _title_similarity(core, cand_title, subject))
+            a_sim = _author_similarity(author, cand_author, subject)
+            if author.strip():
+                matched = (t_sim >= 0.65 and a_sim >= 0.45) or (t_sim >= 0.88 and not cand_author)
+                score = t_sim * 0.72 + a_sim * 0.28
+            else:
+                matched = t_sim >= 0.72
+                score = t_sim
+            if not matched and did not in merged:
+                continue
+            board = item.get("board") if isinstance(item.get("board"), dict) else {}
+            prev_score = merged[did]["score"] if did in merged else 0.0
+            merged[did] = {
+                "id": did,
+                "title": subject or (merged[did]["title"] if did in merged else ""),
+                "url": str(item.get("url") or (merged[did]["url"] if did in merged else f"{base_url}/d/{did}")),
+                "board": str(board.get("name") or (merged[did]["board"] if did in merged else "")),
+                "narrator": str(book.get("narrator") or ""),
+                "format": str(book.get("format") or ""),
+                "year": str(book.get("year") or ""),
+                "score": round(max(score, prev_score), 3),
+            }
+
+        ranked = sorted(merged.values(), key=lambda d: (-d["score"], -int(d["id"]) if d["id"].isdigit() else 0))
+        return ranked[:limit]
 
     # prepare
 
     def prepare(self, title: str, files: list[Path], manual: dict | None = None, choose: int | None = None,
-                accept_duplicate: bool = False, discussion: str | None = None) -> dict:
+                accept_duplicate: bool = False, discussion: str | None = None, board: str | None = None) -> dict:
         review = self.review(title, files, (manual or {}).get("author") or "")
         fields = self.compose_fields(review, manual, choose, accept_duplicate, discussion)
-        return self.create_job(review, fields, discussion)
+        return self.create_job(review, fields, discussion, board)
 
     def review(self, title: str, files: list[Path], author: str = "") -> dict:
         """Read the files and look the book up. Nothing is saved; the Review screen shows the result."""
@@ -413,6 +636,8 @@ class Uploader:
             fields["author"] = author
         lookup = self.forum().ok(self.forum().request("GET", "/metadata/search", query={"title": fields["title"], "author": fields.get("author", "")}),
                                  "Looking up the book")
+        seed_dups = [d for d in lookup.get("duplicates", []) if isinstance(d, dict)]
+        duplicates = self.find_duplicates(fields["title"], fields.get("author", ""), fields.get("series", ""), seed=seed_dups)
         return {
             "account": info["account"],
             "boards": info["boards"],
@@ -421,7 +646,7 @@ class Uploader:
             "measured": {k: v for k, v in audio.release_fields().items() if v},
             "fields": fields,
             "suggestions": [s for s in lookup.get("suggestions", []) if isinstance(s, dict)],
-            "duplicates": [d for d in lookup.get("duplicates", []) if isinstance(d, dict)],
+            "duplicates": duplicates,
         }
 
     @staticmethod
@@ -435,7 +660,10 @@ class Uploader:
 
     def compose_fields(self, review: dict, manual: dict | None = None, choose: int | None = None,
                        accept_duplicate: bool = False, discussion: str | None = None) -> dict:
-        """Merge file tags, the chosen edition and manual values. Raises when the uploader must decide."""
+        """Merge file tags, the chosen edition and manual values. Raises when the uploader must decide.
+
+        In manual, None keeps the tag/edition value while "" explicitly clears it.
+        """
         fields = dict(review["fields"])
         suggestions, duplicates = review["suggestions"], review["duplicates"]
         if duplicates and not accept_duplicate and not discussion:
@@ -450,10 +678,16 @@ class Uploader:
             chosen = suggestions[0] if suggestions else {}
         if choose is None and (conflicts := self.conflicts(fields, chosen)):
             raise UploaderError("File tags conflict with the lookup for: " + ", ".join(conflicts) + ". Choose an edition or enter the values.")
-        for key in ("author", "narrator", "series", "seriesNumber", "year", "publisher", "description", "coverUrl"):
+        for key in EDITION_FIELDS:
             if not fields.get(key) and chosen.get(key):
                 fields[key] = str(chosen[key])
-        fields.update({k: v for k, v in (manual or {}).items() if v})
+        for key, value in (manual or {}).items():
+            if value is None:
+                continue
+            if value == "":
+                fields.pop(key, None)
+            else:
+                fields[key] = value
         fields.update(review["measured"])  # measured properties always win
         if not fields.get("author"):
             raise UploaderError("Enter the author with --author.")
@@ -463,10 +697,12 @@ class Uploader:
         """Check the exact forum post with a dry run, then save the job with fresh protected values."""
         identifier, password = media.new_identifier(), media.new_password()
         destination = {"discussionId": discussion} if discussion else {"boardSlug": board or self.store.setting("board")}
+        publish_after = self.store.setting("publish_after") or "upload"
         release = {k: v for k, v in fields.items() if isinstance(v, str) and v}
         release["compressedWith"] = "7-Zip"
+        validated_release = _append_fresh_note(release) if publish_after == "upload" else release
         dry = self.forum().ok(self.forum().request("POST", "/releases/validate", body={
-            "destination": destination, "release": {**release, "searchString": identifier, "password": password}}), "Checking the forum post")
+            "destination": destination, "release": {**validated_release, "searchString": identifier, "password": password}}), "Checking the forum post")
 
         job_id = self.store.create(fields["title"], {})
         self.vault.set(f"job:{job_id}:search", identifier)
@@ -482,7 +718,7 @@ class Uploader:
             "group": self.store.setting("group"),
             "msgidPrefix": media.new_identifier()[:16],
             "forumKey": str(uuid.uuid4()),
-            "publishAfter": self.store.setting("publish_after") or "upload",
+            "publishAfter": publish_after,
             "upload": 0,
             "attempt": 0,
         }
@@ -608,9 +844,9 @@ class Uploader:
         release_dir, config_path, nzb_path = self._paths(job)
         server = self.server()
         manifest = job["data"]["manifest"]
+        poster = (self.store.setting("poster") or "").strip() or media.new_poster()
         config = usenet.nyuu_config(server, group=manifest["group"], identifier=self._secret(job, "search"),
-                                    msgid_prefix=job["data"]["msgidPrefix"], nzb_path=nzb_path,
-                                    poster=self.store.setting("poster") or "abook uploader <uploader@abook.invalid>")
+                                    msgid_prefix=job["data"]["msgidPrefix"], nzb_path=nzb_path, poster=poster)
         usenet.write_private(config_path, json.dumps(config))
         job = self.store.save(job, "uploading", "posting to Usenet")
         try:
@@ -643,7 +879,8 @@ class Uploader:
         """A confirmed upload is published before any index lists it. The post tells readers so, and the index check
         carries on after publishing. Weaker than index-first: it can't catch a provider that accepted the articles and
         never propagated them, which is what the background check and INDEX_ALERT are for."""
-        job["data"]["manifest"]["forumRequest"]["release"]["notes"] = FRESH_NOTE
+        req_release = job["data"]["manifest"]["forumRequest"]["release"]
+        job["data"]["manifest"]["forumRequest"]["release"] = _append_fresh_note(req_release)
         job["data"]["indexStatus"] = "pending"
         return self.store.save(job, "ready", reason)
 
@@ -677,27 +914,44 @@ class Uploader:
             job = self.store.save(job, "draft", "new release identifier for a second upload")
             return self._advance(job)
 
+    def _query_indexes(self, job: dict) -> tuple[str | None, usenet.Coverage | None, list[Exception]]:
+        """Check configured indexers in order; stop on the first complete match."""
+        data = job["data"]
+        identifier = self._secret(job, "search")
+        group = data["group"]
+        best: usenet.Coverage | None = None
+        errors: list[Exception] = []
+        for idx in self.indexes():
+            try:
+                found = idx.find(identifier, group)
+            except (usenet.RateLimited, usenet.UsenetError) as exc:
+                errors.append(exc)
+                continue
+            coverage = usenet.check_coverage(data["manifest"], found)
+            if coverage.ready:
+                return idx.name, coverage, errors
+            if best is None or (len(coverage.complete) > len(best.complete) and not coverage.problems):
+                best = coverage
+        return None, best, errors
+
     def _check_index(self, job: dict) -> dict:
         """Before publishing, a complete find makes the job ready. A published job keeps its state either way."""
-        index = self.index()
         data = job["data"]
-        if index is None:
+        if not self.indexes():
             data["indexStatus"] = "unavailable"
-            return self._not_indexed(job, "No index key: search an independent index and run check-nzb", now() + 86400)
-        try:
-            found = index.find(self._secret(job, "search"), data["group"])
-        except usenet.RateLimited as exc:
-            data["attempt"] += 1
-            data["indexStatus"] = "unavailable"
-            return self._not_indexed(job, "index rate limited", now() + usenet.next_check_delay(data["attempt"], exc.retry_after))
-        except usenet.UsenetError as exc:
-            data["attempt"] += 1
-            data["indexStatus"] = "unavailable"
-            return self._not_indexed(job, f"index unavailable: {exc}", now() + usenet.next_check_delay(data["attempt"]))
-        coverage = usenet.check_coverage(data["manifest"], found)
-        if coverage.ready:
-            return self._indexed(job, index.name, f"found complete on {index.name}")
+            return self._not_indexed(job, "No index configured: search Binsearch and run check-nzb", now() + 86400)
+        winner, coverage, errors = self._query_indexes(job)
+        if winner:
+            return self._indexed(job, winner, f"found complete on {winner}")
         data["attempt"] += 1
+        if coverage is None:
+            data["indexStatus"] = "unavailable"
+            limited = [e for e in errors if isinstance(e, usenet.RateLimited)]
+            if limited:
+                wait_for = min((e.retry_after for e in limited if e.retry_after is not None), default=None)
+                return self._not_indexed(job, "index rate limited", now() + usenet.next_check_delay(data["attempt"], wait_for))
+            detail = "; ".join(str(e) for e in errors) or "index unreachable"
+            return self._not_indexed(job, f"index unavailable: {detail}", now() + usenet.next_check_delay(data["attempt"]))
         data["indexStatus"] = "pending"
         if now() - data.get("uploadedAt", now()) > INDEX_GIVE_UP_DAYS * 86400:
             return self._not_indexed(job, "The index has not shown the complete release. Recheck or import an NZB", None, pause=True)
@@ -720,17 +974,16 @@ class Uploader:
 
     def _reconcile(self, job: dict) -> dict:
         """Look for an uncertain upload on the index by its exact Message-IDs instead of posting again."""
-        index = self.index()
-        if index is None:
-            return self.store.save(job, "upload_uncertain", "No NZBIndex key: import an NZB from an index search with check-nzb")
-        try:
-            coverage = usenet.check_coverage(job["data"]["manifest"], index.find(self._secret(job, "search"), job["data"]["group"]))
-        except usenet.UsenetError as exc:
-            return self.store.save(job, "upload_uncertain", f"index unavailable: {exc}")
-        if not coverage.ready:
-            return self.store.save(job, "upload_uncertain", "The index does not show the whole upload: " + coverage.summary())
-        job["data"]["uploadedAt"] = now()
-        return self._indexed(job, index.name, "the index shows the complete upload")
+        if not self.indexes():
+            return self.store.save(job, "upload_uncertain", "No index configured: import an NZB from an index search with check-nzb")
+        winner, coverage, errors = self._query_indexes(job)
+        if winner:
+            job["data"]["uploadedAt"] = now()
+            return self._indexed(job, winner, f"{winner} shows the complete upload")
+        if coverage is None:
+            detail = "; ".join(str(e) for e in errors) or "index unreachable"
+            return self.store.save(job, "upload_uncertain", f"index unavailable: {detail}")
+        return self.store.save(job, "upload_uncertain", "The index does not show the whole upload: " + coverage.summary())
 
     def check_nzb(self, job_id: str, path: Path, from_index: bool) -> dict:
         """Verify an NZB from another index. Coverage is checked; the origin is the uploader's word."""
@@ -818,10 +1071,6 @@ class Uploader:
             self.current.stop()
 
 
-def _fold(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", " ", text.casefold()).strip()
-
-
 def index_pending(job: dict) -> bool:
     """Published before an index confirmed it, so an index check or NZB import can still confirm it."""
     return job["state"] in DONE_STATES and not job["data"].get("index")
@@ -883,8 +1132,8 @@ def setup(store: Store, vault: Vault) -> None:
         "usenet_port": ask("Usenet TLS port", "usenet_port", "563"),
         "usenet_user": ask("Usenet username", "usenet_user"),
         "usenet_connections": ask("Connections", "usenet_connections", "3"),
-        "group": ask("Newsgroup", "group", "alt.binaries.audiobooks"),
-        "poster": ask("Poster name and address", "poster", "abook uploader <uploader@abook.invalid>"),
+        "group": ask("Newsgroup", "group", DEFAULT_GROUP),
+        "poster": input(f"Poster header (leave blank for random per upload) [{store.setting('poster', '') or ''}]: ").strip(),
         "publish_after": ask("Publish after the upload or after the index lists it (upload/index)", "publish_after", "upload"),
     }
     if values["publish_after"] not in ("upload", "index"):
@@ -893,11 +1142,14 @@ def setup(store: Store, vault: Vault) -> None:
         values[f"tool_{name}"] = ask(f"{name} executable", f"tool_{name}", shutil.which(name) or name)
     values["usenet_ssl"] = "1"
     secrets = {key: getpass.getpass(f"{label} (leave blank to keep): ").strip()
-               for key, label in (("forum_key", "Forum API key"), ("usenet_password", "Usenet password"), ("nzbindex_key", "NZBIndex API key (optional)"))}
+               for key, label in (("forum_key", "Forum API key"), ("usenet_password", "Usenet password"),
+                                  ("nzbindex_key", "NZBIndex API key (optional; Binsearch works without one)"))}
     app = Uploader(store, vault)
     app.configure(values, secrets)
     result = app.test_setup()
     print(f"Usenet server: {result['greeting']}")
+    if warning := result.get("groupWarning"):
+        print(f"Warning: {warning}")
     boards = result["boards"]
     if not boards:
         raise UploaderError("This account has no forum boards open to API publishing.")
@@ -910,7 +1162,7 @@ def setup(store: Store, vault: Vault) -> None:
     print("Setup complete.")
 
 
-def prepare_folder(app: Uploader, parent: Path) -> int:
+def prepare_folder(app: Uploader, parent: Path, board: str | None = None) -> int:
     """Queue every book in parent. A book that needs a decision is reported and left for prepare."""
     books = media.book_folders(parent)
     if not books:
@@ -918,7 +1170,7 @@ def prepare_folder(app: Uploader, parent: Path) -> int:
     skipped = 0
     for title, files in books:
         try:
-            job = app.prepare(title, files)
+            job = app.prepare(title, files, board=board)
             print(f"{job['id']}  {job['data']['subject']}")
         except (UploaderError, media.MediaError) as exc:
             skipped += 1
@@ -940,19 +1192,34 @@ def run_queue(app: Uploader, wait: bool) -> int:
     return 0 if not problems and not any(list_line(j).startswith("!") for j in jobs) else 2
 
 
+def format_duplicate(dup: dict) -> str:
+    bits = [b for b in (dup.get("board"), dup.get("narrator") and f"Read by {dup['narrator']}", dup.get("format"), dup.get("year")) if b]
+    extra = f" [{', '.join(bits)}]" if bits else ""
+    return f"#{dup['id']}  {dup['title']}{extra}\n    {dup.get('url', '')}".rstrip()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="uploader.py", description="abook release uploader")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("setup")
+    d = sub.add_parser("check-dupes", help="check the forum catalogue for existing releases")
+    d.add_argument("--title", required=True)
+    d.add_argument("--author", default="")
+    d.add_argument("--series", default="")
+    d.add_argument("--json", action="store_true", dest="as_json")
     p = sub.add_parser("prepare")
     p.add_argument("--title", required=True)
     p.add_argument("--file", action="append", required=True, type=Path)
-    for name in ("author", "narrator", "series", "series-number", "year", "publisher", "description", "cover-url"):
+    for name in ("author", "narrator", "series", "series-number", "year", "audiobook-copyright",
+                 "publisher", "abridged", "tags", "ripper", "proxy-for", "notes", "description", "cover-url"):
         p.add_argument(f"--{name}")
+    p.add_argument("--board", help="board slug to post to instead of the Setup default")
     p.add_argument("--choose", type=int)
     p.add_argument("--accept-duplicate", action="store_true")
     p.add_argument("--discussion")
-    sub.add_parser("prepare-folder", help="prepare one job per subfolder, each holding one book's audio").add_argument("parent", type=Path)
+    pf = sub.add_parser("prepare-folder", help="prepare one job per subfolder, each holding one book's audio")
+    pf.add_argument("parent", type=Path)
+    pf.add_argument("--board", help="board slug to post to instead of the Setup default")
     sub.add_parser("run-queue", help="build, upload and publish every queued job in turn, and run due index checks").add_argument(
         "--wait", action="store_true", help="then keep running index checks until none is left")
     sub.add_parser("discard", help="remove a job that has not started uploading").add_argument("job")
@@ -982,12 +1249,26 @@ def main(argv: list[str] | None = None) -> int:
             setup(store, vault)
             return 0
         app = Uploader(store, vault)
+        if args.command == "check-dupes":
+            dupes = app.find_duplicates(args.title, args.author, args.series)
+            if args.as_json:
+                print(json.dumps(dupes, indent=2))
+            elif not dupes:
+                print("No existing releases matched.")
+            else:
+                for dup in dupes:
+                    print(format_duplicate(dup))
+            return 2 if dupes else 0
         if args.command == "prepare":
-            manual = {"author": args.author, "narrator": args.narrator, "series": args.series, "seriesNumber": args.series_number,
-                      "year": args.year, "publisher": args.publisher, "description": args.description, "coverUrl": args.cover_url}
-            job = app.prepare(args.title, args.file, manual, args.choose, args.accept_duplicate, args.discussion)
+            manual = {
+                "author": args.author, "narrator": args.narrator, "series": args.series, "seriesNumber": args.series_number,
+                "year": args.year, "audiobookCopyright": args.audiobook_copyright, "publisher": args.publisher,
+                "abridged": args.abridged, "tags": args.tags, "ripper": args.ripper, "proxyFor": args.proxy_for,
+                "notes": args.notes, "description": args.description, "coverUrl": args.cover_url,
+            }
+            job = app.prepare(args.title, args.file, manual, args.choose, args.accept_duplicate, args.discussion, args.board)
         elif args.command == "prepare-folder":
-            return prepare_folder(app, args.parent)
+            return prepare_folder(app, args.parent, args.board)
         elif args.command == "run-queue":
             return run_queue(app, args.wait)
         elif args.command == "discard":
@@ -1018,6 +1299,8 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("Stopped. Run resume to continue.", file=sys.stderr)
         return 130
+    finally:
+        store.close()
 
 
 if __name__ == "__main__":

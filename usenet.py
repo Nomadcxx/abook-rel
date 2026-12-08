@@ -9,13 +9,14 @@ index file may arrive later.
 from __future__ import annotations
 
 import collections
+import html
 import json
 import os
 import random
 import re
 import signal
-import ssl
 import socket
+import ssl
 import subprocess
 import threading
 import time
@@ -31,6 +32,14 @@ MAX_COLLECTIONS = 5
 MAX_SEARCH_BYTES = 2 * 1024 * 1024
 HTTP_TIMEOUT = 30
 NZBINDEX_API = "https://api.nzbindex.com/api"
+BINSEARCH_URL = "https://www.binsearch.info"
+_BINSEARCH_TOKEN_RE = re.compile(r"^[A-Za-z0-9_=-]{8,128}$")
+_ROW_RE = re.compile(r"<tr\b[^>]*>(.*?)</tr>", re.IGNORECASE | re.DOTALL)
+_CHECKBOX_RE = re.compile(r'<input\b[^>]*type=["\']checkbox["\'][^>]*name=["\']([^"\']+)["\']|'
+                          r'<input\b[^>]*name=["\']([^"\']+)["\'][^>]*type=["\']checkbox["\']', re.IGNORECASE)
+_DETAILS_RE = re.compile(r'href=["\']/details/[^"\']+["\'][^>]*>(.*?)</a>', re.IGNORECASE | re.DOTALL)
+_GROUP_LINK_RE = re.compile(r'href=["\']/search\?[^"\']*\bgroup=([^"&\'#]+)', re.IGNORECASE)
+_TAG_RE = re.compile(r"<[^>]+>")
 
 
 class UsenetError(Exception):
@@ -175,10 +184,10 @@ def message_ids(nzb: list[NzbFile]) -> dict[str, dict[str, str]]:
     return {f.filename: {str(n): m for n, m in f.segments.items()} for f in nzb if f.filename}
 
 
-# NZBIndex ----------------------------------------------------------------
+# Indexes -----------------------------------------------------------------
 
-def _get(url: str, limit: int) -> bytes:
-    request = urllib.request.Request(url, headers={"User-Agent": "abook-release-uploader/1", "Accept": "application/json"})
+def _http_get(url: str, limit: int, accept: str) -> bytes:
+    request = urllib.request.Request(url, headers={"User-Agent": "abook-release-uploader/1", "Accept": accept})
     try:
         with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT, context=ssl.create_default_context()) as response:
             data = response.read(limit + 1)
@@ -192,6 +201,14 @@ def _get(url: str, limit: int) -> bytes:
     if len(data) > limit:
         raise UsenetError("The index response was larger than expected.")
     return data
+
+
+def _get(url: str, limit: int) -> bytes:
+    return _http_get(url, limit, "application/json")
+
+
+def _get_html(url: str, limit: int) -> bytes:
+    return _http_get(url, limit, "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 
 
 class NzbIndex:
@@ -221,6 +238,52 @@ class NzbIndex:
 
     def find(self, identifier: str, group: str) -> list[list[NzbFile]]:
         return [parse_nzb(self.nzb(item["id"])) for item in self.search(identifier, group)]
+
+
+def binsearch_url(identifier: str, group: str, base: str = BINSEARCH_URL) -> str:
+    """Direct Binsearch search link filtered to the release group."""
+    return f"{base.rstrip('/')}/search?" + urllib.parse.urlencode({"q": identifier, "group": group})
+
+
+class Binsearch:
+    """Keyless discovery client for Binsearch's search and NZB download endpoints."""
+
+    name = "Binsearch"
+
+    def __init__(self, base: str = BINSEARCH_URL, fetch=_get_html):
+        self.base, self.fetch = base.rstrip("/"), fetch
+
+    def search(self, identifier: str, group: str) -> list[str]:
+        raw = self.fetch(binsearch_url(identifier, group, self.base), MAX_SEARCH_BYTES).decode("utf-8", "replace")
+        if "binsearch" not in raw.lower() and "<form" not in raw.lower():
+            raise UsenetError("Binsearch did not return a readable search page.")
+        matches: list[str] = []
+        seen: set[str] = set()
+        for row in _ROW_RE.findall(raw):
+            cb = _CHECKBOX_RE.search(row)
+            if not cb:
+                continue
+            token = (cb.group(1) or cb.group(2) or "").strip()
+            if not _BINSEARCH_TOKEN_RE.fullmatch(token) or token in seen:
+                continue
+            details = _DETAILS_RE.search(row)
+            subject = html.unescape(_TAG_RE.sub("", details.group(1))) if details else ""
+            groups = [urllib.parse.unquote(html.unescape(g)).strip() for g in _GROUP_LINK_RE.findall(row)]
+            if identifier in subject and group in groups:
+                seen.add(token)
+                matches.append(token)
+                if len(matches) >= MAX_COLLECTIONS:
+                    break
+        return matches
+
+    def nzb(self, identifier: str, collection_id: str) -> bytes:
+        if not _BINSEARCH_TOKEN_RE.fullmatch(collection_id):
+            raise UsenetError("Binsearch returned an unexpected collection ID.")
+        query = urllib.parse.urlencode({"q": identifier, collection_id: "on"})
+        return self.fetch(f"{self.base}/nzb?{query}", MAX_NZB_BYTES)
+
+    def find(self, identifier: str, group: str) -> list[list[NzbFile]]:
+        return [parse_nzb(self.nzb(identifier, cid)) for cid in self.search(identifier, group)]
 
 
 def next_check_delay(attempt: int, retry_after: int | None = None) -> int:
@@ -310,12 +373,17 @@ class NyuuProcess:
     def _read(self) -> None:
         assert self.process.stdout is not None
         buffer = b""
-        while chunk := self.process.stdout.read(512):
-            buffer += chunk
-            *lines, buffer = re.split(rb"[\r\n]", buffer)
-            for line in lines:
-                if line.strip():
-                    self.lines.append(self.redact(line.decode("utf-8", "replace"))[:300])
+        try:
+            while chunk := self.process.stdout.read(512):
+                buffer += chunk
+                *lines, buffer = re.split(rb"[\r\n]", buffer)
+                for line in lines:
+                    if line.strip():
+                        self.lines.append(self.redact(line.decode("utf-8", "replace"))[:300])
+            if buffer.strip():
+                self.lines.append(self.redact(buffer.decode("utf-8", "replace"))[:300])
+        finally:
+            self.process.stdout.close()
 
     @property
     def pid(self) -> int:

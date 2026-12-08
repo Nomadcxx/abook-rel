@@ -35,12 +35,27 @@ SECRET_USER = "synthetic-user-4417"
 SECRET_PASS = "synthetic-pass-9921"
 
 
-def tone(path: Path, seconds: float = 2, rate: int = 44100, tags: dict | None = None) -> Path:
-    codec = ["-c:a", "aac", "-b:a", "48k"] if path.suffix in (".m4b", ".m4a") else ["-c:a", "libmp3lame", "-b:a", "64k"]
+def tone(path: Path, seconds: float = 2, rate: int = 44100, tags: dict | None = None,
+         bitrate: str | None = None, chapters: int = 0) -> Path:
+    codec = ["-c:a", "aac", "-b:a", bitrate or "48k"] if path.suffix in (".m4b", ".m4a") else ["-c:a", "libmp3lame", "-b:a", bitrate or "64k"]
     meta = [arg for k, v in (tags or {}).items() for arg in ("-metadata", f"{k}={v}")]
-    fmt = ["-f", "mp4"] if path.suffix == ".m4b" else []
-    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}:sample_rate={rate}",
-                    *codec, *meta, *fmt, str(path)], check=True)
+    fmt = ["-f", "mp4"] if path.suffix in (".m4b", ".m4a") else []
+    extra_in = []
+    chap_file = None
+    if chapters > 0:
+        chap_file = path.with_suffix(".ffmeta")
+        step = max(1, int((seconds * 1000) // chapters))
+        lines = [";FFMETADATA1"]
+        for i in range(chapters):
+            lines += ["[CHAPTER]", "TIMEBASE=1/1000", f"START={i * step}", f"END={(i + 1) * step}", f"title=Chapter {i + 1}"]
+        chap_file.write_text("\n".join(lines) + "\n")
+        extra_in = ["-i", str(chap_file), "-map_metadata", "1"]
+    try:
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}:sample_rate={rate}",
+                        *extra_in, *codec, *meta, *fmt, str(path)], check=True)
+    finally:
+        if chap_file and chap_file.exists():
+            chap_file.unlink()
     return path
 
 
@@ -52,15 +67,37 @@ class MediaTest(unittest.TestCase):
         self.dir = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.dir)
 
-    def test_clean_m4b(self):
-        book = tone(self.dir / "book.m4b", tags={"album": "Synthetic Book", "artist": "Ada Writer", "composer": "Sam Reader", "date": "2021"})
+    def test_clean_m4b_with_chapters_and_clean_publisher(self):
+        book = tone(self.dir / "book.m4b", 4, chapters=3, tags={
+            "album": "Synthetic Book", "artist": "Ada Writer", "composer": "Sam Reader",
+            "date": "2021", "copyright": "©2021 Ada Writer (P)2024 Tantor Media",
+        })
         audio = media.inspect([book])
         self.assertEqual(audio.format, "M4B")
         self.assertEqual(len(audio.tracks), 1)
-        self.assertGreater(audio.duration, 1.5)
+        self.assertGreater(audio.duration, 3.5)
+        self.assertEqual(audio.chapters, 3)
         tags = media.book_tags(audio)
         self.assertEqual((tags["title"], tags["author"], tags["narrator"], tags["year"]), ("Synthetic Book", "Ada Writer", "Sam Reader", "2021"))
-        self.assertEqual(audio.release_fields()["fileCount"], "1")
+        self.assertEqual(tags.get("audiobookCopyright"), "2024")
+        self.assertNotIn("publisher", tags, "copyright string must not pollute publisher")
+        rel = audio.release_fields()
+        self.assertEqual(rel["fileCount"], "1")
+        self.assertEqual(rel["chapters"], "3")
+
+    def test_multi_part_m4b_and_multi_disc_mp3_are_accepted(self):
+        p2 = tone(self.dir / "Part 2.m4b", 2, chapters=2, tags={"album": "Big Book (Part 2)"})
+        p1 = tone(self.dir / "Part 1.m4b", 2, chapters=2, tags={"album": "Big Book (Part 1)"})
+        audio = media.inspect([p2, p1])
+        self.assertEqual(audio.format, "M4B")
+        self.assertEqual([t.path.name for t in audio.tracks], ["Part 1.m4b", "Part 2.m4b"])
+        self.assertEqual(audio.chapters, 4)
+        self.assertEqual(media.book_tags(audio)["title"], "Big Book")
+
+        d1 = tone(self.dir / "01.mp3", 1, tags={"album": "Series Book (Disc 1)", "disc": "1/2", "track": "1/1"})
+        d2 = tone(self.dir / "02.mp3", 1, tags={"album": "Series Book (Disc 2)", "disc": "2/2", "track": "1/1"})
+        mp3_set = media.inspect([d2, d1])
+        self.assertEqual([t.path.name for t in mp3_set.tracks], ["01.mp3", "02.mp3"])
 
     def test_mp3_set_uses_track_numbers_over_filenames(self):
         names = {"b.mp3": 1, "a.mp3": 2, "c.mp3": 3}
@@ -68,18 +105,25 @@ class MediaTest(unittest.TestCase):
         audio = media.inspect(files)
         self.assertEqual([t.path.name for t in audio.tracks], ["b.mp3", "a.mp3", "c.mp3"])
 
-    def test_mp3_set_without_tags_uses_natural_order(self):
-        files = [tone(self.dir / n, 1) for n in ("Track 10.mp3", "Track 2.mp3", "Track 1.mp3")]
+    def test_mp3_set_without_tags_uses_natural_order_and_weighted_bitrate(self):
+        files = [
+            tone(self.dir / "Track 10.mp3", 4, bitrate="128k"),
+            tone(self.dir / "Track 2.mp3", 4, bitrate="128k"),
+            tone(self.dir / "Track 1.mp3", 1, bitrate="32k"),
+        ]
         audio = media.inspect(files)
         self.assertEqual([t.path.name for t in audio.tracks], ["Track 1.mp3", "Track 2.mp3", "Track 10.mp3"])
+        reported = int(audio.release_fields()["bitrate"].split()[0])
+        self.assertGreater(reported, 90, "short low-bitrate intro track must not dominate reported bitrate")
 
     def test_rejects_mixed_broken_and_inconsistent_input(self):
-        m4b = tone(self.dir / "a.m4b", 1)
+        m4b = tone(self.dir / "a.m4b", 1, tags={"album": "Book A"})
+        other_book = tone(self.dir / "e.m4b", 1, tags={"album": "Book B"})
         mp3 = tone(self.dir / "b.mp3", 1)
         broken = self.dir / "c.mp3"
         broken.write_bytes(b"not audio" * 100)
         other_rate = tone(self.dir / "d.mp3", 1, rate=22050)
-        for files in ([m4b, mp3], [mp3, broken], [mp3, other_rate], [mp3, mp3], [m4b, tone(self.dir / "e.m4b", 1)], []):
+        for files in ([m4b, mp3], [mp3, broken], [mp3, other_rate], [mp3, mp3], [m4b, other_book], []):
             with self.subTest(files=[f.name for f in files]), self.assertRaises(media.MediaError):
                 media.inspect(files)
 
@@ -230,6 +274,47 @@ class NzbIndexTest(unittest.TestCase):
             usenet.NzbIndex("k", fetch=fetch).search("x", "g")
         self.assertEqual(caught.exception.retry_after, 120)
 
+    def test_default_group_and_binsearch_url(self):
+        self.assertEqual(uploader.DEFAULT_GROUP, "alt.binaries.mp3.abooks")
+        self.assertEqual(usenet.binsearch_url("abc123", uploader.DEFAULT_GROUP),
+                         "https://www.binsearch.info/search?q=abc123&group=alt.binaries.mp3.abooks")
+
+
+class BinsearchTest(unittest.TestCase):
+    def test_search_filters_exact_token_and_group_and_fetches_nzb(self):
+        m = manifest()
+        calls = []
+        search_html = """<!DOCTYPE html><html><title>Binsearch</title><body>
+        <form action="/nzb" method="GET"><table>
+        <tr><td>1.</td><td><input type="checkbox" class="mx-2" name="YzRkNGY5MTgtN2VkYy0zOGRj"/></td>
+            <td><a href="/details/YzRkNGY5MTgtN2VkYy0zOGRj">token123 [01/06] - &quot;rel.7z.001&quot;</a>
+            <a href="/search?group=alt.binaries.test">alt.binaries.test</a></td></tr>
+        <tr><td>2.</td><td><input type="checkbox" name="wronggroup123456"/></td>
+            <td><a href="/details/wronggroup123456">token123 [01/06]</a>
+            <a href="/search?group=alt.binaries.other">alt.binaries.other</a></td></tr>
+        <tr><td>3.</td><td><input type="checkbox" name="unrelated123456"/></td>
+            <td><a href="/details/unrelated123456">somethingelse [01/06]</a>
+            <a href="/search?group=alt.binaries.test">alt.binaries.test</a></td></tr>
+        </table></form></body></html>""".encode()
+
+        def fetch(url, limit):
+            calls.append(url)
+            if "/search?" in url:
+                return search_html
+            return nzb_xml(m).replace(b"http://www.newzbin.com/DTD/2003/nzb", b"https://www.newzbin.com/DTD/2003/nzb")
+
+        bs = usenet.Binsearch(fetch=fetch)
+        found = bs.find("token123", "alt.binaries.test")
+        self.assertEqual(len(found), 1)
+        self.assertTrue(usenet.check_coverage(m, found).ready)
+        self.assertEqual(calls[0], "https://www.binsearch.info/search?q=token123&group=alt.binaries.test")
+        self.assertEqual(calls[1], "https://www.binsearch.info/nzb?q=token123&YzRkNGY5MTgtN2VkYy0zOGRj=on")
+
+    def test_unreadable_page_raises_usenet_error(self):
+        bs = usenet.Binsearch(fetch=lambda url, limit: b"<html><body>Just a moment...</body></html>")
+        with self.assertRaises(usenet.UsenetError):
+            bs.search("token123", "alt.binaries.test")
+
 
 # Workflow ----------------------------------------------------------------
 
@@ -238,12 +323,14 @@ FAKE_NYUU = textwrap.dedent(r'''
     import json, os, sys, time, math
     log = os.environ["FAKE_NYUU_LOG"]
     args = sys.argv[1:]
-    with open(log, "a") as fh:
-        fh.write(json.dumps({"argv": sys.argv, "env": dict(os.environ)}) + "\n")
     if args and args[0] == "--help":
+        with open(log, "a") as fh:
+            fh.write(json.dumps({"argv": sys.argv, "env": dict(os.environ)}) + "\n")
         print("Nyuu v0.4.2")
         sys.exit(0)
     config = json.load(open(args[args.index("--config") + 1]))
+    with open(log, "a") as fh:
+        fh.write(json.dumps({"argv": sys.argv, "env": dict(os.environ), "from": config.get("from"), "groups": config.get("groups")}) + "\n")
     files = args[args.index("--") + 1:]
     mode = os.environ.get("FAKE_NYUU_MODE", "ok")
     print("Posting with user " + config["user"] + " and " + config["password"], flush=True)
@@ -283,6 +370,8 @@ class MemoryKeyring:
 class FakeForum:
     """Loopback stand-in for the developer API. It keeps receipts by idempotency key like the server."""
 
+    base = "https://forum.invalid"
+
     def __init__(self):
         self.account = "41"
         self.calls = []
@@ -291,7 +380,10 @@ class FakeForum:
         self.reject_next_publish = None
         self.key_status = 200
         self.duplicates = []
-        self.suggestions = [{"title": "Synthetic Book", "author": "Ada Writer", "narrator": "Sam Reader", "year": "2020", "source": "test"}]
+        self.catalogue: list[dict] = []
+        self.suggestions = [{"title": "Synthetic Book", "author": "Ada Writer", "narrator": "Sam Reader",
+                             "year": "2020", "publisher": "Tantor Audio", "abridged": "No", "tags": "Sci-Fi",
+                             "coverUrl": "https://covers.invalid/1.jpg", "source": "test"}]
         self.moderation = "published"
         self.scopes = ["catalogue:read", "releases:publish"]
 
@@ -302,6 +394,13 @@ class FakeForum:
         if path == "/capabilities":
             return uploader.ForumResponse(200, {"accountId": self.account, "scopes": self.scopes,
                                                 "boards": [{"slug": "fiction", "name": "Fiction"}, {"slug": "horror", "name": "Horror"}]})
+        if path == "/books":
+            q = query or {}
+            items = list(self.catalogue)
+            for field in ("title", "author", "series"):
+                if needle := (q.get(field) or "").lower():
+                    items = [i for i in items if needle in i.get("subject", "").lower()]
+            return uploader.ForumResponse(200, {"items": items, "nextBefore": None})
         if path == "/metadata/search":
             return uploader.ForumResponse(200, {"suggestions": self.suggestions, "duplicates": self.duplicates})
         if path == "/releases/validate":
@@ -329,7 +428,8 @@ class FakeForum:
 class FakeIndex:
     name = "Fake index"
 
-    def __init__(self):
+    def __init__(self, name: str = "Fake index"):
+        self.name = name
         self.nzbs = []
         self.calls = 0
         self.error = None
@@ -353,6 +453,7 @@ class WorkflowBase(unittest.TestCase):
         os.environ["FAKE_NYUU_LOG"] = str(self.log)
         os.environ.pop("FAKE_NYUU_MODE", None)
         self.store = uploader.Store(self.dir / "home")
+        self.addCleanup(self.store.close)
         # Most checks here follow the index-first flow; PublishOnUploadTest covers the default.
         for key, value in {"forum_url": "https://forum.invalid", "usenet_host": "news.invalid", "usenet_port": "563", "usenet_user": SECRET_USER,
                            "group": "alt.binaries.test", "board": "fiction", "tool_nyuu": str(nyuu), "publish_after": "index"}.items():
@@ -386,6 +487,9 @@ class WorkflowTest(WorkflowBase):
         job = self.app.start(job["id"])
         self.assertEqual(job["state"], "waiting_index")
         self.assertEqual(len(self.nyuu_runs()), 1)
+        self.assertRegex(self.nyuu_runs()[0]["from"], r"^[a-z0-9]{10} <[a-z0-9]{10}@usenet\.invalid>$")
+        self.assertEqual(self.app.binsearch_url(job["id"]),
+                         f"https://www.binsearch.info/search?q={self.vault.get('job:' + job['id'] + ':search')}&group=alt.binaries.test")
         self.index_original(job)
         job = self.app.resume(job["id"], recheck=True)
         self.assertEqual(job["state"], "published", job["reason"])
@@ -396,6 +500,10 @@ class WorkflowTest(WorkflowBase):
         self.assertEqual((release["searchString"], release["password"]), (search, password))
         self.assertEqual(release["duration"], "0h 00m")
         self.assertEqual(release["narrator"], "Sam Reader")
+        self.assertEqual(release["abridged"], "No")
+        self.assertEqual(release["tags"], "Sci-Fi")
+        self.assertEqual(release["publisher"], "Tantor Audio")
+        self.assertEqual(release["coverUrl"], "https://covers.invalid/1.jpg")
         # The search identifier is part of the outer file names; the forum request keeps vault references.
         db = (self.dir / "home" / "jobs.sqlite").read_bytes()
         for secret in (password, SECRET_PASS, "abook_synthetic"):
@@ -411,6 +519,48 @@ class WorkflowTest(WorkflowBase):
         self.assertTrue(all(SECRET_PASS not in line and SECRET_USER not in line for line in self.store.get(job["id"])["data"]["log"]))
         self.assertEqual(oct((self.dir / "home").stat().st_mode & 0o777), "0o700")
         self.assertEqual(oct((self.dir / "home" / "jobs.sqlite").stat().st_mode & 0o777), "0o600")
+
+    def test_cleared_fields_stay_cleared_and_board_override_applies(self):
+        self.forum.suggestions = [{
+            "title": "Synthetic Book", "author": "Ada Writer", "narrator": "Sam Reader",
+            "series": "Wrong Series", "seriesNumber": "9", "year": "1999", "description": "Wrong blurb",
+            "abridged": "No", "tags": "Wrong Tag", "source": "test",
+        }]
+        job = self.prepared(
+            choose=0,
+            manual={"series": "", "seriesNumber": "", "year": "", "description": "", "tags": "", "proxyFor": "Chev"},
+            board="horror",
+        )
+        release = job["data"]["release"]
+        for cleared in ("series", "seriesNumber", "year", "description", "tags"):
+            self.assertNotIn(cleared, release)
+        self.assertEqual(release["proxyFor"], "Chev")
+        self.assertEqual(job["data"]["destination"], {"boardSlug": "horror"})
+
+    def test_default_indexes_use_binsearch_and_fallback_from_nzbindex(self):
+        bare = uploader.Uploader(self.store, self.vault, forum=self.forum)
+        self.assertEqual([type(i) for i in bare.indexes()], [usenet.Binsearch])
+        self.vault.set("nzbindex_key", "nzbi-key")
+        bare._indexes = None
+        self.assertEqual([type(i) for i in bare.indexes()], [usenet.NzbIndex, usenet.Binsearch])
+
+        job = self.app.start(self.prepared(choose=0)["id"])
+        original = Path(self.store.get(job["id"])["data"]["originalNzb"]).read_bytes()
+        primary = FakeIndex("NZBIndex")
+        primary.error = usenet.UsenetError("down")
+        secondary = FakeIndex("Binsearch")
+        secondary.nzbs = [original]
+        self.app._index = None
+        self.app._indexes = [primary, secondary]
+        job = self.app.resume(job["id"], recheck=True)
+        self.assertEqual((job["state"], job["data"]["index"]), ("published", "Binsearch"))
+        self.assertEqual((primary.calls, secondary.calls), (1, 1))
+
+    def test_setup_warns_on_old_wrong_group(self):
+        self.store.set_setting("group", uploader.OLD_WRONG_GROUP)
+        with mock.patch.object(uploader.usenet, "check_nntp", return_value="200 news.invalid ready"):
+            result = self.app.test_setup()
+        self.assertIn(uploader.DEFAULT_GROUP, result.get("groupWarning", ""))
 
     def test_lost_forum_response_retries_the_same_request(self):
         job = self.app.start(self.prepared(choose=0)["id"])
@@ -639,6 +789,67 @@ class WorkflowTest(WorkflowBase):
         uploader.Vault(Chainer([failing, MemoryKeyring()])).check()
 
 
+class DuplicateCheckTest(WorkflowBase):
+    def setUp(self):
+        super().setUp()
+        self.forum.catalogue = [
+            {
+                "id": "501",
+                "url": "https://abook.link/d/501-way-of-kings",
+                "subject": "Brandon Sanderson - Stormlight Archive 01 - The Way of Kings (2010)",
+                "board": {"slug": "fantasy", "name": "Fantasy", "child": None},
+                "book": {"title": "The Way of Kings", "author": "Brandon Sanderson", "narrator": "Michael Kramer", "format": "M4B", "year": "2010"},
+            },
+            {
+                "id": "502",
+                "url": "https://abook.link/d/502-mistborn",
+                "subject": "Brandon Sanderson - Mistborn 01 - The Final Empire (2006)",
+                "board": {"slug": "fantasy", "name": "Fantasy", "child": None},
+                "book": {"title": "The Final Empire", "author": "Brandon Sanderson", "narrator": "Michael Kramer", "format": "MP3", "year": "2006"},
+            },
+            {
+                "id": "503",
+                "url": "https://abook.link/d/503-fellowship",
+                "subject": "J.R.R. Tolkien - The Lord of the Rings 01 - The Fellowship of the Ring (1954)",
+                "board": {"slug": "fantasy", "name": "Fantasy", "child": None},
+                "book": {"title": "The Fellowship of the Ring", "author": "J.R.R. Tolkien", "narrator": "Rob Inglis", "format": "M4B", "year": "1954"},
+            },
+        ]
+
+    def test_fuzzy_catalogue_lookup_catches_subtitles_folder_noise_and_initials(self):
+        hits = self.app.find_duplicates("01 - The Way of Kings: Book One of the Stormlight Archive [M4B]", "Brandon Sanderson")
+        self.assertEqual([h["id"] for h in hits], ["501"])
+        self.assertEqual(hits[0]["narrator"], "Michael Kramer")
+        self.assertEqual(hits[0]["format"], "M4B")
+        self.assertEqual(hits[0]["url"], "https://abook.link/d/501-way-of-kings")
+
+        tolkien = self.app.find_duplicates("Fellowship of the Ring (Unabridged)", "J. R. R. Tolkien")
+        self.assertEqual([h["id"] for h in tolkien], ["503"])
+
+        none = self.app.find_duplicates("Completely Different Book", "Brandon Sanderson")
+        self.assertEqual(none, [])
+
+    def test_cli_check_dupes_returns_exit_code_and_json(self):
+        buf = io.StringIO()
+        with mock.patch.object(uploader, "data_dir", return_value=self.dir / "home"), \
+             mock.patch.object(uploader, "Vault", return_value=self.vault), \
+             mock.patch.object(uploader.Uploader, "forum", return_value=self.forum), \
+             contextlib.redirect_stdout(buf):
+            rc = uploader.main(["check-dupes", "--title", "The Way of Kings: Book 1", "--author", "Brandon Sanderson", "--json"])
+        self.assertEqual(rc, 2)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload[0]["id"], "501")
+
+        buf2 = io.StringIO()
+        with mock.patch.object(uploader, "data_dir", return_value=self.dir / "home"), \
+             mock.patch.object(uploader, "Vault", return_value=self.vault), \
+             mock.patch.object(uploader.Uploader, "forum", return_value=self.forum), \
+             contextlib.redirect_stdout(buf2):
+            rc2 = uploader.main(["check-dupes", "--title", "Brand New Unseen Novel", "--author", "Unknown Author"])
+        self.assertEqual(rc2, 0)
+        self.assertIn("No existing releases matched", buf2.getvalue())
+
+
 @unittest.skipUnless(HAVE_MEDIA_TOOLS, "needs ffmpeg, ffprobe, 7z and par2")
 class PublishOnUploadTest(WorkflowBase):
     """The default: publish once the upload is confirmed, then keep checking the index."""
@@ -651,10 +862,12 @@ class PublishOnUploadTest(WorkflowBase):
         return self.store.root / "jobs" / job["id"] / "release"
 
     def test_publishes_on_upload_with_a_note_then_settles_when_indexed(self):
-        job = self.app.start(self.prepared(choose=0)["id"])
+        job = self.app.start(self.prepared(choose=0, manual={"notes": "Includes PDF booklet."})["id"])
         self.assertEqual(job["state"], "published", job["reason"])
         self.assertEqual(self.index.calls, 0)
-        self.assertEqual(self.publishes()[0]["body"]["release"]["notes"], uploader.FRESH_NOTE)
+        published_notes = self.publishes()[0]["body"]["release"]["notes"]
+        self.assertIn("Includes PDF booklet.", published_notes)
+        self.assertIn(uploader.FRESH_NOTE, published_notes)
         self.assertGreater(job["next_check_at"], time.time())
         self.assertTrue(uploader.index_pending(job))
         self.assertTrue(self.release_dir(job).exists())
@@ -742,7 +955,9 @@ class BundledToolTest(unittest.TestCase):
     def test_setup_path_then_bundled_copy_then_path_lookup(self):
         home = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, home)
-        app = uploader.Uploader(uploader.Store(home / "home"), uploader.Vault(MemoryKeyring()))
+        store = uploader.Store(home / "home")
+        self.addCleanup(store.close)
+        app = uploader.Uploader(store, uploader.Vault(MemoryKeyring()))
         app.store.set_setting("tool_nyuu", "/opt/nyuu")
         bundled = home / "tools"
         bundled.mkdir()
@@ -827,6 +1042,7 @@ class NyuuFixtureTest(unittest.TestCase):
     def test_deterministic_message_ids_round_trip(self):
         server = NntpFixture()
         threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         work = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, work)
