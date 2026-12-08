@@ -184,9 +184,10 @@ class Forum:
     def ok(self, response: ForumResponse, action: str) -> dict:
         if response.status in (200, 201):
             return response.body
-        message = (response.body.get("error") or {}).get("message") or f"HTTP {response.status}"
-        fields = (response.body.get("error") or {}).get("fields") or {}
-        detail = "; ".join(f"{k}: {v}" for k, v in fields.items())
+        error = response.body.get("error") or {}
+        message = error.get("message") or f"HTTP {response.status}"
+        fields = error.get("fields") or {}
+        detail = "; ".join(f"{k}: {v}" for k, v in fields.items()) if isinstance(fields, dict) else ""
         raise UploaderError(f"{action} failed: {message}" + (f" ({detail})" if detail else ""))
 
 
@@ -1038,7 +1039,12 @@ class Uploader:
             return self.store.save(job, "publishing", "The forum is busy; the same request will be retried", now() + (response.retry_after or 300))
         if response.status == 401:
             return self.store.save(job, "publishing", "The forum key was rejected. Run setup with a current key for the same account, then resume")
-        message = (response.body.get("error") or {}).get("message") or f"HTTP {response.status}"
+        error = response.body.get("error") or {}
+        message = error.get("message") or f"HTTP {response.status}"
+        fields = error.get("fields") or {}
+        detail = "; ".join(f"{k}: {v}" for k, v in fields.items()) if isinstance(fields, dict) else ""
+        if detail:
+            message = f"{message} ({detail})"
         code = response.code or ""
         # After an attempt with no answer, only checks the server makes after its receipt lookup prove nothing was posted.
         if data.get("outcomeUnknown") and not (code.startswith("destination_") or code == "forum_validation"):

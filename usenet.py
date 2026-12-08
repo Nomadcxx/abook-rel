@@ -319,6 +319,10 @@ def nyuu_config(server: Server, *, group: str, identifier: str, msgid_prefix: st
         "subject": identifier + ' [{0filenum}/{files}] - "{filename}" yEnc ({part}/{parts}) {filesize}',
         "message-id": msgid_prefix + "-{0filenum}-{0part}@abook.invalid",
         "keep-message-id": True,
+        "timeout": "60s",
+        # With deterministic Message-IDs, retrying a timed-out POST triggers 441 435 when the server accepted it.
+        # Handing timed-out posts to the STAT checker confirms accepted articles and reposts missing ones.
+        "on-post-timeout": ["ignore"],
         "check-connections": 1,
         "check-tries": 3,
         "check-post-tries": 2,

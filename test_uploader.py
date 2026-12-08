@@ -409,8 +409,16 @@ class FakeForum:
             key = headers["Idempotency-Key"]
             if self.reject_next_publish:
                 rejection, self.reject_next_publish = self.reject_next_publish, None
-                status, code = rejection if isinstance(rejection, tuple) else (rejection, "destination_disabled")
-                return uploader.ForumResponse(status, {"error": {"code": code, "message": "Refused."}})
+                if isinstance(rejection, tuple) and len(rejection) == 3:
+                    status, code, fields = rejection
+                elif isinstance(rejection, tuple):
+                    status, code, fields = rejection[0], rejection[1], None
+                else:
+                    status, code, fields = rejection, "destination_disabled", None
+                err = {"code": code, "message": "Refused."}
+                if fields:
+                    err["fields"] = fields
+                return uploader.ForumResponse(status, {"error": err})
             fresh = key not in self.receipts
             if fresh:
                 self.receipts[key] = {"discussionId": str(100 + len(self.receipts)), "postId": "9", "postNumber": 1,
@@ -739,6 +747,14 @@ class WorkflowTest(WorkflowBase):
         with self.assertRaisesRegex(uploader.UploaderError, "rejected"):
             self.app.retarget(job["id"], "horror", None)
 
+    def test_rejected_publish_reports_validation_fields(self):
+        job = self.app.start(self.prepared(choose=0)["id"])
+        self.index_original(job)
+        self.forum.reject_next_publish = (422, "forum_validation", {"title": "Rejected by forum validation."})
+        job = self.app.resume(job["id"], recheck=True)
+        self.assertEqual(job["state"], "error")
+        self.assertIn("title: Rejected by forum validation.", job["reason"])
+
     def test_a_different_account_cannot_publish_the_job(self):
         job = self.app.start(self.prepared(choose=0)["id"])
         self.index_original(job)
@@ -988,74 +1004,129 @@ class NntpFixture(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self):
-        self.articles = {}
+    def __init__(self, *, timeout_once_accept: set[str] | None = None, timeout_once_drop: set[str] | None = None):
+        self.lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.articles: dict[str, dict[str, str]] = {}
+        self.timeout_once_accept = set(timeout_once_accept or ())
+        self.timeout_once_drop = set(timeout_once_drop or ())
+        self.duplicate_rejects = 0
+        self.post_attempts: dict[str, int] = {}
         super().__init__(("127.0.0.1", 0), NntpHandler)
 
 
 class NntpHandler(socketserver.StreamRequestHandler):
     def send(self, line):
         self.wfile.write(line.encode() + b"\r\n")
+        self.wfile.flush()
 
     def handle(self):
-        self.send("200 fixture ready")
-        while line := self.rfile.readline():
-            cmd = line.decode("latin1").strip()
-            verb = cmd.split(" ", 1)[0].upper()
-            if verb == "QUIT":
-                self.send("205 bye")
-                return
-            if verb == "AUTHINFO":
-                self.send("381 more" if cmd.upper().startswith("AUTHINFO USER") else "281 ok")
-            elif verb == "MODE":
-                self.send("200 reader")
-            elif verb == "DATE":
-                self.send("111 20261204000000")
-            elif verb == "GROUP":
-                self.send(f"211 0 0 0 {cmd.split(' ', 1)[1]}")
-            elif verb == "STAT":
-                msgid = cmd.split(" ", 1)[1].strip("<>")
-                self.send(f"223 0 <{msgid}>" if msgid in self.server.articles else "430 no such article")
-            elif verb == "POST":
-                self.send("340 send")
-                headers, body, in_body = {}, [], False
-                while (data := self.rfile.readline()) not in (b".\r\n", b""):
-                    text = data.decode("latin1").rstrip("\r\n")
-                    if not in_body and text == "":
-                        in_body = True
-                    elif not in_body and ":" in text:
-                        k, v = text.split(":", 1)
-                        headers[k.strip().lower()] = v.strip()
-                msgid = headers.get("message-id", "").strip("<>")
-                self.server.articles[msgid] = headers
-                self.send(f"240 <{msgid}>")
-            elif verb == "CAPABILITIES":
-                self.send("101 caps")
-                for cap in ("VERSION 2", "READER", "POST", "AUTHINFO USER", "."):
-                    self.send(cap)
-            else:
-                self.send("500 unknown")
+        try:
+            self.send("200 fixture ready")
+            while line := self.rfile.readline():
+                cmd = line.decode("latin1").strip()
+                verb = cmd.split(" ", 1)[0].upper()
+                if verb == "QUIT":
+                    self.send("205 bye")
+                    return
+                if verb == "AUTHINFO":
+                    self.send("381 more" if cmd.upper().startswith("AUTHINFO USER") else "281 ok")
+                elif verb == "MODE":
+                    self.send("200 reader")
+                elif verb == "DATE":
+                    self.send("111 20261204000000")
+                elif verb == "GROUP":
+                    self.send(f"211 0 0 0 {cmd.split(' ', 1)[1]}")
+                elif verb == "STAT":
+                    msgid = cmd.split(" ", 1)[1].strip("<>")
+                    with self.server.lock:
+                        present = msgid in self.server.articles
+                    self.send(f"223 0 <{msgid}>" if present else "430 no such article")
+                elif verb == "POST":
+                    self.send("340 send")
+                    headers, in_body = {}, False
+                    while (data := self.rfile.readline()) not in (b".\r\n", b""):
+                        text = data.decode("latin1").rstrip("\r\n")
+                        if not in_body and text == "":
+                            in_body = True
+                        elif not in_body and ":" in text:
+                            k, v = text.split(":", 1)
+                            headers[k.strip().lower()] = v.strip()
+                    msgid = headers.get("message-id", "").strip("<>")
+                    stall = False
+                    duplicate = False
+                    with self.server.lock:
+                        self.server.post_attempts[msgid] = self.server.post_attempts.get(msgid, 0) + 1
+                        if msgid in self.server.articles:
+                            self.server.duplicate_rejects += 1
+                            duplicate = True
+                        elif msgid in self.server.timeout_once_accept:
+                            self.server.timeout_once_accept.remove(msgid)
+                            self.server.articles[msgid] = headers
+                            stall = True
+                        elif msgid in self.server.timeout_once_drop:
+                            self.server.timeout_once_drop.remove(msgid)
+                            stall = True
+                        else:
+                            self.server.articles[msgid] = headers
+                    if duplicate:
+                        self.send("441 435 Duplicate")
+                    elif stall:
+                        self.server.stop_event.wait(3.0)
+                        return
+                    else:
+                        self.send(f"240 <{msgid}>")
+                elif verb == "CAPABILITIES":
+                    self.send("101 caps")
+                    for cap in ("VERSION 2", "READER", "POST", "AUTHINFO USER", "."):
+                        self.send(cap)
+                else:
+                    self.send("500 unknown")
+        except OSError:
+            return
+
+
+class NyuuConfigTest(unittest.TestCase):
+    def test_nyuu_config_handles_post_timeouts_via_stat(self):
+        cfg = usenet.nyuu_config(
+            usenet.Server("news.invalid", 563, True, SECRET_USER, SECRET_PASS, 3),
+            group="alt.binaries.mp3.abooks", identifier="tok", msgid_prefix="pfx123",
+            nzb_path=Path("/tmp/out.nzb"), poster="p <p@p.invalid>",
+        )
+        self.assertTrue(cfg["keep-message-id"])
+        self.assertEqual(cfg["timeout"], "60s")
+        self.assertEqual(cfg["on-post-timeout"], ["ignore"])
+        self.assertEqual(cfg["check-connections"], 1)
+        self.assertEqual(cfg["check-tries"], 3)
+        self.assertEqual(cfg["check-post-tries"], 2)
 
 
 @unittest.skipUnless(NYUU and Path(NYUU).exists(), "set ABOOK_NYUU to a Nyuu 0.4.2 executable")
 class NyuuFixtureTest(unittest.TestCase):
-    def test_deterministic_message_ids_round_trip(self):
-        server = NntpFixture()
+    def _run_nyuu(self, server: NntpFixture, sizes=(("tok.7z.001", 1_600_000), ("tok.7z.002", 300_000), ("tok.vol0+1.par2", 50_000)), **overrides):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
+        self.addCleanup(server.stop_event.set)
         work = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, work)
         files = []
-        for name, size in (("tok.7z.001", 1_600_000), ("tok.7z.002", 300_000), ("tok.vol0+1.par2", 50_000)):
+        for name, size in sizes:
             (work / name).write_bytes(os.urandom(size))
             files.append({"name": name, "parts": max(1, -(-size // media.ARTICLE_BYTES)), "kind": "archive", "size": size})
         config = usenet.nyuu_config(usenet.Server("127.0.0.1", server.server_address[1], False, SECRET_USER, SECRET_PASS, 2),
                                     group="alt.binaries.test", identifier="tok", msgid_prefix="pfx123", nzb_path=work / "out.nzb", poster="t <t@t.invalid>")
         config["check-delay"] = "0s"
+        config.update(overrides)
         usenet.write_private(work / "c.json", json.dumps(config))
         proc = usenet.NyuuProcess(NYUU, work / "c.json", [work / f["name"] for f in files], [SECRET_PASS], work)
-        self.assertEqual(proc.wait(120), 0, "\n".join(proc.lines))
+        code = proc.wait(120)
+        return code, proc, work, files
+
+    def test_deterministic_message_ids_round_trip(self):
+        server = NntpFixture()
+        code, proc, work, files = self._run_nyuu(server)
+        self.assertEqual(code, 0, "\n".join(proc.lines))
         self.assertTrue(any("Finished uploading" in line for line in proc.lines), "Nyuu reports progress through the pipe")
         expected = usenet.expected_message_ids(files, "pfx123")
         self.assertEqual(set(server.articles), {m for parts in expected.values() for m in parts.values()})
@@ -1065,6 +1136,30 @@ class NyuuFixtureTest(unittest.TestCase):
             for part, msgid in parts.items():
                 self.assertIn(f'"{name}"', server.articles[msgid]["subject"])
                 self.assertIn(f"({part}/{len(parts)})", server.articles[msgid]["subject"])
+        self.assertTrue(usenet.check_coverage({"group": "alt.binaries.test", "files": files, "messageIds": expected}, [nzb]).ready)
+
+    def test_post_timeout_after_accept_uses_stat_instead_of_duplicate_441(self):
+        server = NntpFixture(timeout_once_accept={"pfx123-1-1@abook.invalid"})
+        code, proc, work, files = self._run_nyuu(server, sizes=(("tok.7z.001", 800_000), ("tok.vol0+1.par2", 50_000)),
+                                                 **{"timeout": "1s", "check-recheck-delay": "0s"})
+        self.assertEqual(code, 0, "\n".join(proc.lines))
+        self.assertEqual(server.duplicate_rejects, 0)
+        self.assertEqual(server.post_attempts["pfx123-1-1@abook.invalid"], 1)
+        expected = usenet.expected_message_ids(files, "pfx123")
+        nzb = usenet.parse_nzb((work / "out.nzb").read_bytes())
+        self.assertEqual(usenet.message_ids(nzb), expected)
+        self.assertTrue(usenet.check_coverage({"group": "alt.binaries.test", "files": files, "messageIds": expected}, [nzb]).ready)
+
+    def test_post_timeout_before_accept_reposts_via_stat_check(self):
+        server = NntpFixture(timeout_once_drop={"pfx123-1-1@abook.invalid"})
+        code, proc, work, files = self._run_nyuu(server, sizes=(("tok.7z.001", 800_000), ("tok.vol0+1.par2", 50_000)),
+                                                 **{"timeout": "1s", "check-recheck-delay": "0s"})
+        self.assertEqual(code, 0, "\n".join(proc.lines))
+        self.assertEqual(server.duplicate_rejects, 0)
+        self.assertEqual(server.post_attempts["pfx123-1-1@abook.invalid"], 2)
+        expected = usenet.expected_message_ids(files, "pfx123")
+        nzb = usenet.parse_nzb((work / "out.nzb").read_bytes())
+        self.assertEqual(usenet.message_ids(nzb), expected)
         self.assertTrue(usenet.check_coverage({"group": "alt.binaries.test", "files": files, "messageIds": expected}, [nzb]).ready)
 
 
