@@ -47,6 +47,7 @@ NYUU_VERSION = "0.4.2"
 BUNDLED_TOOLS = Path(sys.executable).parent / "tools" if getattr(sys, "frozen", False) else None
 FORUM_URL = "https://abook.link"
 DEFAULT_GROUP = "alt.binaries.mp3.abooks"
+DEFAULT_CONNECTIONS = usenet.DEFAULT_CONNECTIONS
 OLD_WRONG_GROUP = "alt.binaries.audiobooks"
 KEY_PREFIX = "abook_"  # DeveloperAccess::TOKEN_PREFIX on the forum
 KEY_HELP = "Create one on the forum under your avatar > Settings > Security > API keys, as a full key rather than read-only."
@@ -411,6 +412,18 @@ def _author_similarity(query_author: str, candidate_author: str, candidate_subje
     return 0.7 if surname and surname in cs else 0.0
 
 
+def parse_connections(raw: str | int | None) -> int:
+    if raw is None or str(raw).strip() == "":
+        return DEFAULT_CONNECTIONS
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        raise UploaderError(f"Connections must be a whole number between 1 and {usenet.MAX_CONNECTIONS}.") from None
+    if not 1 <= value <= usenet.MAX_CONNECTIONS:
+        raise UploaderError(f"Connections must be a whole number between 1 and {usenet.MAX_CONNECTIONS}.")
+    return value
+
+
 def _append_fresh_note(release: dict) -> dict:
     updated = dict(release)
     existing = (updated.get("notes") or "").strip()
@@ -458,7 +471,7 @@ class Uploader:
         s = self.store.setting
         return usenet.Server(host=s("usenet_host") or "", port=int(s("usenet_port") or 563), ssl=s("usenet_ssl", "1") == "1",
                              user=s("usenet_user") or "", password=self.vault.require("usenet_password", "Usenet password"),
-                             connections=int(s("usenet_connections") or 3))
+                             connections=parse_connections(s("usenet_connections")))
 
     def tool(self, name: str) -> str:
         """The path set in Setup, else the bundled copy, else the name for a PATH lookup."""
@@ -505,6 +518,8 @@ class Uploader:
         self.vault.check()
         if secrets.get("forum_key") and not secrets["forum_key"].startswith(KEY_PREFIX):
             raise UploaderError(f"That is not a developer key; those start with {KEY_PREFIX}. {KEY_HELP}")
+        if "usenet_connections" in values:
+            values = {**values, "usenet_connections": str(parse_connections(values["usenet_connections"]))}
         for key, value in values.items():
             self.store.set_setting(key, value)
         for key, value in secrets.items():
@@ -1137,7 +1152,7 @@ def setup(store: Store, vault: Vault) -> None:
         "usenet_host": ask("Usenet server", "usenet_host"),
         "usenet_port": ask("Usenet TLS port", "usenet_port", "563"),
         "usenet_user": ask("Usenet username", "usenet_user"),
-        "usenet_connections": ask("Connections", "usenet_connections", "3"),
+        "usenet_connections": ask("Posting connections (Nyuu adds 1-4 check connections)", "usenet_connections", str(DEFAULT_CONNECTIONS)),
         "group": ask("Newsgroup", "group", DEFAULT_GROUP),
         "poster": input(f"Poster header (leave blank for random per upload) [{store.setting('poster', '') or ''}]: ").strip(),
         "publish_after": ask("Publish after the upload or after the index lists it (upload/index)", "publish_after", "upload"),
@@ -1208,6 +1223,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="uploader.py", description="abook release uploader")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("setup")
+    cfg = sub.add_parser("config", help="view or update non-secret settings without rerunning full setup")
+    cfg.add_argument("--connections", help=f"posting connections (1-{usenet.MAX_CONNECTIONS}; Nyuu adds 1-4 check connections)")
+    cfg.add_argument("--group", help="Usenet newsgroup")
+    cfg.add_argument("--board", help="default forum board slug")
+    cfg.add_argument("--publish-after", choices=("upload", "index"), dest="publish_after")
     d = sub.add_parser("check-dupes", help="check the forum catalogue for existing releases")
     d.add_argument("--title", required=True)
     d.add_argument("--author", default="")
@@ -1253,6 +1273,23 @@ def main(argv: list[str] | None = None) -> int:
         vault = Vault()
         if args.command == "setup":
             setup(store, vault)
+            return 0
+        if args.command == "config":
+            if args.connections is not None:
+                store.set_setting("usenet_connections", str(parse_connections(args.connections)))
+            if args.group is not None:
+                store.set_setting("group", args.group.strip())
+            if args.board is not None:
+                store.set_setting("board", args.board.strip())
+            if args.publish_after is not None:
+                store.set_setting("publish_after", args.publish_after)
+            conns = parse_connections(store.setting("usenet_connections"))
+            chk = usenet.check_connections(conns)
+            print(f"Forum: {store.setting('forum_url', FORUM_URL)}")
+            print(f"Board: {store.setting('board', '') or '(not set)'}")
+            print(f"Group: {store.setting('group', DEFAULT_GROUP) or DEFAULT_GROUP}")
+            print(f"Connections: {conns} posting + {chk} check ({conns + chk} total)")
+            print(f"Publish after: {store.setting('publish_after', 'upload') or 'upload'}")
             return 0
         app = Uploader(store, vault)
         if args.command == "check-dupes":

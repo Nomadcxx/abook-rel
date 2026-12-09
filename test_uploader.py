@@ -1087,23 +1087,47 @@ class NntpHandler(socketserver.StreamRequestHandler):
 
 
 class NyuuConfigTest(unittest.TestCase):
-    def test_nyuu_config_handles_post_timeouts_via_stat(self):
+    def test_nyuu_config_handles_post_timeouts_via_stat_and_scales_checks(self):
+        default_server = usenet.Server("news.invalid", 563, True, SECRET_USER, SECRET_PASS)
+        self.assertEqual(default_server.connections, 12)
         cfg = usenet.nyuu_config(
-            usenet.Server("news.invalid", 563, True, SECRET_USER, SECRET_PASS, 3),
+            default_server,
             group="alt.binaries.mp3.abooks", identifier="tok", msgid_prefix="pfx123",
             nzb_path=Path("/tmp/out.nzb"), poster="p <p@p.invalid>",
         )
         self.assertTrue(cfg["keep-message-id"])
         self.assertEqual(cfg["timeout"], "60s")
         self.assertEqual(cfg["on-post-timeout"], ["ignore"])
-        self.assertEqual(cfg["check-connections"], 1)
+        self.assertEqual(cfg["connections"], 12)
+        self.assertEqual(cfg["check-connections"], 3)
         self.assertEqual(cfg["check-tries"], 3)
         self.assertEqual(cfg["check-post-tries"], 2)
+        for posting, expected_check in ((1, 1), (3, 1), (7, 1), (8, 2), (12, 3), (16, 4), (30, 4)):
+            self.assertEqual(usenet.check_connections(posting), expected_check)
+
+    def test_parse_connections_and_config_cli(self):
+        self.assertEqual(uploader.parse_connections(None), 12)
+        self.assertEqual(uploader.parse_connections(""), 12)
+        self.assertEqual(uploader.parse_connections("16"), 16)
+        for bad in ("0", "-1", "51", "abc"):
+            with self.assertRaises(uploader.UploaderError):
+                uploader.parse_connections(bad)
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        with mock.patch.dict(os.environ, {"ABOOK_UPLOADER_HOME": str(tmp)}):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = uploader.main(["config", "--connections", "16", "--group", "alt.binaries.mp3.abooks"])
+            self.assertEqual(rc, 0)
+            self.assertIn("16 posting + 4 check (20 total)", buf.getvalue())
+            store = uploader.Store(tmp)
+            self.addCleanup(store.close)
+            self.assertEqual(store.setting("usenet_connections"), "16")
 
 
 @unittest.skipUnless(NYUU and Path(NYUU).exists(), "set ABOOK_NYUU to a Nyuu 0.4.2 executable")
 class NyuuFixtureTest(unittest.TestCase):
-    def _run_nyuu(self, server: NntpFixture, sizes=(("tok.7z.001", 1_600_000), ("tok.7z.002", 300_000), ("tok.vol0+1.par2", 50_000)), **overrides):
+    def _run_nyuu(self, server: NntpFixture, sizes=(("tok.7z.001", 1_600_000), ("tok.7z.002", 300_000), ("tok.vol0+1.par2", 50_000)), connections: int = 2, **overrides):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
@@ -1114,7 +1138,7 @@ class NyuuFixtureTest(unittest.TestCase):
         for name, size in sizes:
             (work / name).write_bytes(os.urandom(size))
             files.append({"name": name, "parts": max(1, -(-size // media.ARTICLE_BYTES)), "kind": "archive", "size": size})
-        config = usenet.nyuu_config(usenet.Server("127.0.0.1", server.server_address[1], False, SECRET_USER, SECRET_PASS, 2),
+        config = usenet.nyuu_config(usenet.Server("127.0.0.1", server.server_address[1], False, SECRET_USER, SECRET_PASS, connections),
                                     group="alt.binaries.test", identifier="tok", msgid_prefix="pfx123", nzb_path=work / "out.nzb", poster="t <t@t.invalid>")
         config["check-delay"] = "0s"
         config.update(overrides)
@@ -1157,6 +1181,16 @@ class NyuuFixtureTest(unittest.TestCase):
         self.assertEqual(code, 0, "\n".join(proc.lines))
         self.assertEqual(server.duplicate_rejects, 0)
         self.assertEqual(server.post_attempts["pfx123-1-1@abook.invalid"], 2)
+        expected = usenet.expected_message_ids(files, "pfx123")
+        nzb = usenet.parse_nzb((work / "out.nzb").read_bytes())
+        self.assertEqual(usenet.message_ids(nzb), expected)
+        self.assertTrue(usenet.check_coverage({"group": "alt.binaries.test", "files": files, "messageIds": expected}, [nzb]).ready)
+
+
+    def test_parallel_default_connections_round_trip(self):
+        server = NntpFixture()
+        code, proc, work, files = self._run_nyuu(server, connections=usenet.DEFAULT_CONNECTIONS)
+        self.assertEqual(code, 0, "\n".join(proc.lines))
         expected = usenet.expected_message_ids(files, "pfx123")
         nzb = usenet.parse_nzb((work / "out.nzb").read_bytes())
         self.assertEqual(usenet.message_ids(nzb), expected)

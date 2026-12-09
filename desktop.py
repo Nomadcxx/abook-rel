@@ -79,7 +79,7 @@ SETUP_COLUMNS = [
       [("forum_url", "Forum address", False), ("forum_key", "API key", True), ("board", "Default board", False)]),
      ("Tools", "Leave blank to use the copy that came with the app." if uploader.BUNDLED_TOOLS else "Leave blank to use the program on your PATH.",
       [("tool_ffprobe", "FFprobe", False), ("tool_7z", "7-Zip", False), ("tool_par2", "par2", False), ("tool_nyuu", "Nyuu", False)])],
-    [("Usenet server", "Leave Newsgroup as alt.binaries.mp3.abooks. Leave Poster blank for a random From header on each upload.",
+    [("Usenet server", "Connections is posting connections (default 12; Nyuu adds 1-4 check connections). Leave Newsgroup as alt.binaries.mp3.abooks and Poster blank for a random From header.",
       [("usenet_host", "Server", False), ("usenet_port", "TLS port", False), ("usenet_user", "Username", False),
        ("usenet_password", "Password", True), ("usenet_connections", "Connections", False),
        ("group", "Newsgroup", False), ("poster", "Poster (optional)", False)]),
@@ -88,7 +88,7 @@ SETUP_COLUMNS = [
       [("nzbindex_key", "NZBIndex API key", True), ("publish_after", "Publish", False)])],
 ]
 PUBLISH_CHOICES = (("upload", "As soon as the upload is confirmed"), ("index", "After an index lists the release"))
-SETUP_DEFAULTS = {"forum_url": uploader.FORUM_URL, "usenet_port": "563", "usenet_connections": "3", "group": uploader.DEFAULT_GROUP}
+SETUP_DEFAULTS = {"forum_url": uploader.FORUM_URL, "usenet_port": "563", "usenet_connections": str(uploader.DEFAULT_CONNECTIONS), "group": uploader.DEFAULT_GROUP}
 ABRIDGED_CHOICES = (("No (Unabridged)", "No"), ("Yes (Abridged)", "Yes"), ("Not specified", ""))
 ABRIDGED_TO_LABEL = {value: label for label, value in ABRIDGED_CHOICES}
 ABRIDGED_FROM_LABEL = {label: value for label, value in ABRIDGED_CHOICES}

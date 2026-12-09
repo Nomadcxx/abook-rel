@@ -70,7 +70,7 @@ The app opens on Setup the first time.
 ![Setup](docs/img/setup.png)
 
 - **Forum.** The address is filled in. Paste your API key and press **Test and save**. Pick your default board, then press **Test and save** again.
-- **Usenet server.** Your provider's server, TLS port (563 for most providers), username, password and connections (3 is plenty). Leave the newsgroup as `alt.binaries.mp3.abooks`. Leave Poster blank for a random `From` header on each upload.
+- **Usenet server.** Your provider's server, TLS port (563 for most providers), username, password and posting connections (defaults to 12; Nyuu adds 1–4 check connections, so leave 4 below your provider's limit). Leave the newsgroup as `alt.binaries.mp3.abooks`. Leave Poster blank for a random `From` header on each upload.
 - **Tools.** Leave these blank to use the copies that come with the download, or the tools on your PATH if you run from source. Otherwise give the full path to each one.
 - **Index.** Binsearch is checked automatically without a key. An NZBIndex API key is optional; with one, the app checks NZBIndex first and falls back to Binsearch.
 - **Publish.** "As soon as the upload is confirmed" posts the thread once the upload is done. "After an index lists the release" waits until an index shows it, which can take hours.
@@ -127,6 +127,7 @@ If no index lists the release within 6 hours, the job turns red. Check Binsearch
 
 ```sh
 python3 uploader.py setup                                  # same settings as the app's Setup
+python3 uploader.py config [--connections 16]               # view or change non-secret settings
 python3 uploader.py check-dupes --title "Book" --author "Author" # check the catalogue for duplicates
 python3 uploader.py prepare --title "Book" --file book.m4b       # --file once per track; --board SLUG to override
 python3 uploader.py start JOB_ID

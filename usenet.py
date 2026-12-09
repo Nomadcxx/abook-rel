@@ -295,6 +295,14 @@ def next_check_delay(attempt: int, retry_after: int | None = None) -> int:
 
 # Nyuu --------------------------------------------------------------------
 
+DEFAULT_CONNECTIONS = 12
+MAX_CONNECTIONS = 50
+
+
+def check_connections(posting: int) -> int:
+    """Scale STAT check connections with posting concurrency so verification keeps pace on high-RTT links."""
+    return min(4, max(1, posting // 4))
+
 @dataclass
 class Server:
     host: str
@@ -302,7 +310,7 @@ class Server:
     ssl: bool
     user: str
     password: str
-    connections: int = 3
+    connections: int = DEFAULT_CONNECTIONS
 
 
 def nyuu_config(server: Server, *, group: str, identifier: str, msgid_prefix: str, nzb_path: Path, poster: str) -> dict:
@@ -323,7 +331,7 @@ def nyuu_config(server: Server, *, group: str, identifier: str, msgid_prefix: st
         # With deterministic Message-IDs, retrying a timed-out POST triggers 441 435 when the server accepted it.
         # Handing timed-out posts to the STAT checker confirms accepted articles and reposts missing ones.
         "on-post-timeout": ["ignore"],
-        "check-connections": 1,
+        "check-connections": check_connections(server.connections),
         "check-tries": 3,
         "check-post-tries": 2,
         "out": str(nzb_path),
