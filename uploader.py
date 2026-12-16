@@ -223,6 +223,8 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.lock = threading.Lock()
         self.db.executescript(SCHEMA)
+        # Setup in 0.1.x saved the old group, so an update moves those installs to the right one.
+        self.db.execute("UPDATE settings SET value = ? WHERE key = 'group' AND value = ?", (DEFAULT_GROUP, OLD_WRONG_GROUP))
 
     def close(self) -> None:
         with self.lock:

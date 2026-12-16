@@ -70,7 +70,7 @@ The app opens on Setup the first time.
 ![Setup](docs/img/setup.png)
 
 - **Forum.** The address is filled in. Paste your API key and press **Test and save**. Pick your default board, then press **Test and save** again.
-- **Usenet server.** Your provider's server, TLS port (563 for most providers), username, password and posting connections (defaults to 12; Nyuu adds 1–4 check connections, so leave 4 below your provider's limit). Leave the newsgroup as `alt.binaries.mp3.abooks`. Leave Poster blank for a random `From` header on each upload.
+- **Usenet server.** Your provider's server, TLS port (563 for most providers), username, password and posting connections (defaults to 12; Nyuu adds 1–4 check connections, so leave 4 below your provider's limit). Leave the newsgroup as `alt.binaries.mp3.abooks`. Versions before 0.2.0 used `alt.binaries.audiobooks`, and updating switches that over for you. Leave Poster blank for a random `From` header on each upload.
 - **Tools.** Leave these blank to use the copies that come with the download, or the tools on your PATH if you run from source. Otherwise give the full path to each one.
 - **Index.** Binsearch is checked automatically without a key. An NZBIndex API key is optional; with one, the app checks NZBIndex first and falls back to Binsearch.
 - **Publish.** "As soon as the upload is confirmed" posts the thread once the upload is done. "After an index lists the release" waits until an index shows it, which can take hours.

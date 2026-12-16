@@ -570,6 +570,12 @@ class WorkflowTest(WorkflowBase):
             result = self.app.test_setup()
         self.assertIn(uploader.DEFAULT_GROUP, result.get("groupWarning", ""))
 
+    def test_reopening_the_store_moves_off_the_old_wrong_group(self):
+        self.store.set_setting("group", uploader.OLD_WRONG_GROUP)
+        store = uploader.Store(self.dir / "home")
+        self.addCleanup(store.close)
+        self.assertEqual(store.setting("group"), uploader.DEFAULT_GROUP)
+
     def test_lost_forum_response_retries_the_same_request(self):
         job = self.app.start(self.prepared(choose=0)["id"])
         self.index_original(job)
