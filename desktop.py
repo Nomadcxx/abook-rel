@@ -98,6 +98,7 @@ REVIEW_FIELDS = (
     ("series", "Series"), ("seriesNumber", "Number"), ("year", "Year"),
     ("audiobookCopyright", "Audio year"), ("publisher", "Publisher"), ("abridged", "Abridged"),
     ("coverUrl", "Cover URL"), ("tags", "Genre / Tags"), ("proxyFor", "Proxy for"),
+    ("audibleAsin", "Audible ASIN"),
 )
 
 

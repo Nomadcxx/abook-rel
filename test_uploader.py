@@ -383,7 +383,7 @@ class FakeForum:
         self.catalogue: list[dict] = []
         self.suggestions = [{"title": "Synthetic Book", "author": "Ada Writer", "narrator": "Sam Reader",
                              "year": "2020", "publisher": "Tantor Audio", "abridged": "No", "tags": "Sci-Fi",
-                             "coverUrl": "https://covers.invalid/1.jpg", "source": "test"}]
+                             "coverUrl": "https://covers.invalid/1.jpg", "audibleAsin": "B000000001", "source": "test"}]
         self.moderation = "published"
         self.scopes = ["catalogue:read", "releases:publish"]
 
@@ -512,6 +512,7 @@ class WorkflowTest(WorkflowBase):
         self.assertEqual(release["tags"], "Sci-Fi")
         self.assertEqual(release["publisher"], "Tantor Audio")
         self.assertEqual(release["coverUrl"], "https://covers.invalid/1.jpg")
+        self.assertEqual(release["audibleAsin"], "B000000001")
         # The search identifier is part of the outer file names; the forum request keeps vault references.
         db = (self.dir / "home" / "jobs.sqlite").read_bytes()
         for secret in (password, SECRET_PASS, "abook_synthetic"):

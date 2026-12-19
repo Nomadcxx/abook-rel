@@ -144,6 +144,8 @@ python3 uploader.py retarget JOB_ID --board SLUG           # same as Change boar
 
 `prepare` stops and tells you when it needs a decision: pick an edition with `--choose N` (`-1` for none), fill in fields such as `--author`, `--cover-url`, `--abridged`, `--tags`, `--proxy-for` or `--board SLUG`, reply to an existing thread with `--discussion ID`, or post anyway with `--accept-duplicate`. `prepare-folder` skips any book that needs a decision and tells you why, so you can prepare that one on its own. `resume --wait` and `run-queue --wait` keep running the index checks until none is left.
 
+Select the matching Audible edition to add its product link. If you already know the edition's ASIN, enter it on Review or pass `--audible-asin`.
+
 ## Your files and privacy
 
 Jobs live in `~/.local/share/abook-uploader` on Linux and `%LOCALAPPDATA%\abook-uploader` on Windows. Set `ABOOK_UPLOADER_HOME` to use another folder. Only your account can read it. The keyring holds your keys, passwords, and each release's archive password and search string. Nyuu reads your Usenet login from a private file that the app deletes when the upload ends.

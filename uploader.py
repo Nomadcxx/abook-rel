@@ -65,7 +65,7 @@ SECRET_SETTINGS = ("forum_key", "usenet_password", "nzbindex_key")
 # 7-Zip's banner: "7-Zip 24.09" (Windows), "7-Zip (a) 24.09" (7za), "7-Zip (z) 22.01" (Debian's 7zz), "7-Zip [64] 16.02" (p7zip).
 SEVEN_ZIP_BANNER = r"7-Zip (?:[(\[][^)\]]*[)\]] )?(\d+\.\d+)"
 EDITION_FIELDS = ("author", "narrator", "series", "seriesNumber", "year", "audiobookCopyright",
-                  "publisher", "abridged", "tags", "description", "coverUrl")
+                  "publisher", "abridged", "tags", "description", "coverUrl", "audibleAsin")
 _STOPWORDS = frozenset({"the", "a", "an", "of", "and", "or", "in", "on", "to", "for", "with", "by", "from",
                         "book", "novel", "vol", "volume", "unabridged", "abridged", "audiobook"})
 _PREFIX_NUM_RE = re.compile(r"^\s*(?:(?:book|vol\.?|volume)\s*)?\d+(?:\.\d+)?\s*(?:-|\.|_)\s+", re.IGNORECASE)
@@ -1239,7 +1239,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--title", required=True)
     p.add_argument("--file", action="append", required=True, type=Path)
     for name in ("author", "narrator", "series", "series-number", "year", "audiobook-copyright",
-                 "publisher", "abridged", "tags", "ripper", "proxy-for", "notes", "description", "cover-url"):
+                 "publisher", "abridged", "tags", "ripper", "proxy-for", "notes", "description", "cover-url", "audible-asin"):
         p.add_argument(f"--{name}")
     p.add_argument("--board", help="board slug to post to instead of the Setup default")
     p.add_argument("--choose", type=int)
@@ -1310,6 +1310,7 @@ def main(argv: list[str] | None = None) -> int:
                 "year": args.year, "audiobookCopyright": args.audiobook_copyright, "publisher": args.publisher,
                 "abridged": args.abridged, "tags": args.tags, "ripper": args.ripper, "proxyFor": args.proxy_for,
                 "notes": args.notes, "description": args.description, "coverUrl": args.cover_url,
+                "audibleAsin": args.audible_asin,
             }
             job = app.prepare(args.title, args.file, manual, args.choose, args.accept_duplicate, args.discussion, args.board)
         elif args.command == "prepare-folder":
