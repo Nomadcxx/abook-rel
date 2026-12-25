@@ -8,7 +8,7 @@ The code lives at https://github.com/Nomadcxx/abook-rel. I use it on Linux. GitH
 
 ## What you need
 
-- **A forum account that can publish.** That means the Uploader group, which a moderator or admin adds to your account. Then make an API key: the [Making an API key](https://abook.link/d/112498) guide on the forum walks you through it.
+- **A forum account that can publish.** That means the Uploader group, which a moderator or admin adds to your account. Then make an API key: the [Making an API key](https://abook.link/d/112498) guide on the forum walks you through it (sign in first, or the link shows as not found).
 - **A Usenet provider** that lets you post over TLS.
 - **To run it from source:** Python 3.12 or newer, plus four free tools: FFprobe (part of FFmpeg), 7-Zip, par2 and [Nyuu 0.4.2](https://github.com/animetosho/Nyuu/releases/tag/v0.4.2). The download below has the tools in it and needs no Python.
 - **A keyring** for your keys and passwords. Windows has Credential Manager built in. On Linux you need GNOME Keyring or KWallet running, which most desktops have. The app refuses to store secrets in a plain file.
