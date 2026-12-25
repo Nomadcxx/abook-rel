@@ -95,6 +95,12 @@ Give each book its own folder, and put those folders inside one folder. On **New
 
 ![Reviewing a folder of books](docs/img/folder-review.png)
 
+### Posting to parking
+
+Want to finish the thread before everyone sees it? Under **Where to post**, pick a Book Post Parking board. The list marks these "not public". You see them if your account can post there.
+
+The upload runs as usual, and the job then says "Parked, not public yet". Press **Open forum post**, tidy up the thread, then use **Move** in the thread tools to put it on a release board. Abot announces it on IRC once you move it.
+
 ### After it's posted
 
 The post tells readers "Freshly uploaded: indexers can take up to 2 hours to list new posts." The app checks Binsearch (and NZBIndex, if you added a key) in the background for up to 14 days. Once an index lists the release, the app deletes its packed copy. Your own audio files stay where they are.
@@ -117,7 +123,7 @@ If no index lists the release within 6 hours, the job turns red. Check Binsearch
 | Published · not on an index yet | See "After it's posted" above. |
 | Stopped with an error | The forum refused the board. **Change board…** posts the same upload somewhere else. |
 | Publishing on the forum, key rejected | Your key expired or you revoked it. Make a new key on the same account, paste it into Setup and press **Publish now**. The app resends the same post and never posts twice. |
-| Parked, not public yet | You posted to a Book Post Parking board. Press **Open forum post**, finish the thread, then use **Move** in the thread tools to put it on a release board. |
+| Parked, not public yet | You posted to a Book Post Parking board. See "Posting to parking" above. |
 | Published, waiting for moderator approval | Nothing to do. A moderator approves it. |
 
 **Stop upload** ends the upload on your computer. Articles the server already took stay posted.
