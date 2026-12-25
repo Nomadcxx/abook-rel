@@ -203,11 +203,18 @@ class App(ttk.Frame):
         self.batch_total, self.batch_skipped = 0, []
         self.creating = False
         self.queue_running = False  # Start queue was pressed and that run has not returned
+        self.batch_book: tuple[str, list[Path]] | None = None  # the folder's book under review; None while reviewing a separate one
+        self.reading = False  # a review is being read
+        self.filled: dict[str, str] = {}  # what the app put in each Review field, to tell edits from it
         self.preview_wanted = False
+        self.preview_seq = 0
+        self.preview_timer: str | None = None
         self.hold_until = 0.0  # background runs wait after a failure
         root.title("abook release uploader")
-        root.geometry(f"{t.px(1080)}x{t.px(880)}")
-        root.minsize(t.px(940), t.px(780))
+        # Room is left for the title bar and a taskbar. Setup and Review scroll when the window is short.
+        width, height = root.winfo_screenwidth(), root.winfo_screenheight() - t.px(80)
+        root.geometry(f"{min(t.px(1080), width)}x{min(t.px(980), height)}")
+        root.minsize(min(t.px(940), width), min(t.px(600), height))
         root.columnconfigure(0, weight=1)
         root.rowconfigure(0, weight=1)
         self.grid(sticky="nsew")
@@ -229,15 +236,31 @@ class App(ttk.Frame):
 
         self.screens = {"Setup": self.build_setup(), "New release": self.build_new(), "Review": self.build_review(), "Jobs": self.build_job()}
         self.root.bind("<Return>", self.on_return)
+        self.root.bind_class("TButton", "<Return>", lambda e: e.widget.invoke())
+        self.root.bind("<FocusIn>", self.scroll_to_focus)
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.root.unbind_class("TCombobox", sequence)  # the wheel must never change a board by accident
+            self.root.bind(sequence, self.on_wheel)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.after(1000, self.tick)
         self.start_screen()
 
     def on_close(self):
+        if self.working() and not messagebox.askyesno(
+                "Close the uploader", "A release is still being worked on. If you close now, its upload may stop partway.\n\n"
+                "The app checks what reached the server the next time you open it. Close anyway?"):
+            return
         try:
             self.app.store.close()
         finally:
             self.root.destroy()
+
+    def working(self) -> bool:
+        """True while a release is being built, uploaded or published. A routine index check does not count."""
+        job_id = self.app.active_job or self.working_on
+        return self.queue_running or self.creating or bool(
+            job_id and any(j["id"] == job_id and j["state"] in ("draft", "prepared", "uploading", "ready", "publishing")
+                           for j in self.app.store.latest(1000)))
 
     # helpers
 
@@ -323,10 +346,52 @@ class App(ttk.Frame):
             self.status_key = self.actions_key = None
             self.refresh_jobs()
 
-    def on_return(self, _event):
-        action = {"New release": self.read_files, "Review": self.review_primary}.get(self.current)
-        if action and not isinstance(self.root.focus_get(), (ttk.Treeview, tk.Text)):
-            action()
+    def on_return(self, event):
+        """Return continues from the book title. Elsewhere it only presses the focused button."""
+        if event.widget is self.title_entry:
+            self.read_files()
+
+    def scroll_area(self, parent) -> ttk.Frame:
+        """A frame that fills row 0 of parent and scrolls when it is taller than the space there."""
+        parent.columnconfigure(0, weight=1)
+        parent.rowconfigure(0, weight=1)
+        canvas = tk.Canvas(parent, background=C["paper"], highlightthickness=0, borderwidth=0, width=1, height=1)
+        canvas.grid(row=0, column=0, sticky="nsew")
+        self.scrolled(parent, canvas)
+        inner = ttk.Frame(canvas)
+        window = canvas.create_window(0, 0, window=inner, anchor="nw")
+
+        def fit(_event):
+            # The height is left to the content, so a notice that appears later makes the page longer.
+            canvas.itemconfigure(window, width=canvas.winfo_width())
+            canvas.configure(scrollregion=(0, 0, canvas.winfo_width(), max(canvas.winfo_height(), inner.winfo_reqheight())))
+
+        canvas.bind("<Configure>", fit)
+        inner.bind("<Configure>", fit)
+        parent.canvas, parent.inner = canvas, inner
+        return inner
+
+    def on_wheel(self, event):
+        canvas = getattr(self.screens[self.current], "canvas", None)
+        if canvas is None or isinstance(event.widget, (ttk.Treeview, tk.Text)) and event.widget.yview() != (0.0, 1.0):
+            return
+        if canvas.yview() != (0.0, 1.0):
+            up = event.num == 4 or event.delta > 0
+            canvas.yview_scroll(-1 if up else 1, "units")
+
+    def scroll_to_focus(self, event):
+        """Bring a field reached with Tab into view."""
+        screen = self.screens.get(getattr(self, "current", ""))
+        canvas = getattr(screen, "canvas", None)
+        if canvas is None or not str(event.widget).startswith(str(screen.inner) + "."):
+            return
+        gap, total = self.theme.px(8), max(1, screen.inner.winfo_height())
+        top = event.widget.winfo_rooty() - screen.inner.winfo_rooty() - gap
+        bottom = top + event.widget.winfo_height() + 2 * gap
+        if top < canvas.canvasy(0):
+            canvas.yview_moveto(top / total)
+        elif bottom > canvas.canvasy(canvas.winfo_height()):
+            canvas.yview_moveto((bottom - canvas.winfo_height()) / total)
 
     def start_screen(self) -> None:
         if not self.app.store.setting("forum_url"):
@@ -355,7 +420,8 @@ class App(ttk.Frame):
 
     def build_setup(self):
         t = self.theme
-        frame = ttk.Frame(self.body)
+        screen = ttk.Frame(self.body)
+        frame = self.scroll_area(screen)
         frame.columnconfigure(0, weight=1, uniform="setup")
         frame.columnconfigure(2, weight=1, uniform="setup")
         frame.columnconfigure(1, minsize=t.px(36))
@@ -390,13 +456,13 @@ class App(ttk.Frame):
                         self.setup_entries[key] = self.labelled(box, row, label, ttk.Entry(box, textvariable=var, show="•" if secret else ""))
                         self.setup_vars[key] = var
                     row += 1
-        footer = ttk.Frame(frame)
-        footer.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(t.px(20), 0))
+        footer = ttk.Frame(screen)
+        footer.grid(row=1, column=0, sticky="ew", pady=(t.px(12), 0))
         footer.columnconfigure(0, weight=1)
         self.setup_result = ttk.Label(footer, text="", style="Muted.TLabel", wraplength=t.px(680), justify="left")
         self.setup_result.grid(row=0, column=0, sticky="w")
         ttk.Button(footer, text="Test and save", style="Primary.TButton", command=self.save_setup).grid(row=0, column=1, sticky="e")
-        return frame
+        return screen
 
     def save_setup(self):
         values = {k: v.get().strip() for k, v in self.setup_vars.items() if k not in uploader.SECRET_SETTINGS}
@@ -498,27 +564,52 @@ class App(ttk.Frame):
         if not books:
             self.fail(uploader.UploaderError("No subfolder there holds audio files. Give each book its own folder."))
             return
-        self.batch, self.batch_total, self.batch_skipped = books, len(books), []
+        if self.wait_for_book():
+            return
+        # A second folder joins the one under review, which goes on from the book on screen.
+        self.return_to_folder()
+        self.batch += books
+        self.batch_total += len(books)
         self.next_book()
+
+    def wait_for_book(self) -> bool:
+        """True, with a note, while a book is being read or saved."""
+        if self.reading or self.creating:
+            self.say("Wait for the last book to finish loading, then try again.", "busy")
+        return self.reading or self.creating
+
+    def return_to_folder(self) -> None:
+        """Put the folder's book under review back at the front, to come up again after a separate book."""
+        if self.batch_book:
+            self.batch.insert(0, self.batch_book)
+            self.batch_book = None
+
+    def leave_folder(self) -> None:
+        self.batch, self.batch_total, self.batch_skipped, self.batch_book = [], 0, [], None
+
+    def skip_book(self):
+        if not self.wait_for_book():
+            self.next_book()
 
     def next_book(self):
         """Review the next book from the folder, or show the queue once every book is reviewed."""
         if not self.batch:
             total, skipped = self.batch_total, self.batch_skipped
-            self.batch_total, self.batch_skipped = 0, []
+            self.leave_folder()
             self.show("Jobs")
             note = f" Skipped {len(skipped)}: {skipped[0]}" + (" and more." if len(skipped) > 1 else "") if skipped else ""
             self.say(f"Reviewed {total} books.{note}", "error" if skipped else "ok")
             return
-        title, files = self.batch.pop(0)
+        self.batch_book = title, files = self.batch.pop(0)
         self.title_var.set(title)
         self.files.delete(*self.files.get_children())
         for path in files:
             self.add_file(str(path))
         self.read_files()
 
-    def book_failed(self, error):
-        if not self.batch_total:
+    def book_failed(self, error, separate=False):
+        self.reading = False
+        if separate or not self.batch_total:
             self.fail(error)
             return
         self.batch_skipped.append(f"{self.title_var.get()} ({error})")
@@ -538,6 +629,8 @@ class App(ttk.Frame):
         view.configure(yscrollcommand=update)
 
     def read_files(self):
+        if self.wait_for_book():
+            return
         title = self.title_var.get().strip()
         if not title:
             self.fail(uploader.UploaderError("Enter the book title."), self.title_entry)
@@ -546,22 +639,34 @@ class App(ttk.Frame):
             self.fail(uploader.UploaderError("Add the audio files."), self.files)
             return
         self.say("Reading the files and looking up the book…", "busy")
-        self.worker.run(self.app.review, title, [Path(f) for f in self.files.get_children()], done=self.review_done, failed=self.book_failed)
+        files = [Path(f) for f in self.files.get_children()]
+        # Files from outside the folder's current book are a separate book, reviewed before the folder goes on.
+        separate = bool(self.batch_total) and not (
+            self.batch_book and {f.resolve() for f in files} & {f.resolve() for f in self.batch_book[1]})
+        self.reading = True
+        self.worker.run(self.app.review, title, files, done=lambda r: self.review_done(r, separate),
+                        failed=lambda e: self.book_failed(e, separate))
 
     # Review
 
     def build_review(self):
         t = self.theme
-        frame = ttk.Frame(self.body)
+        screen = ttk.Frame(self.body)
+        frame = self.scroll_area(screen)
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(3, weight=1)
         self.summary = self.heading(frame, "Review the release", span=1)
         self.section(frame, 2, "Matching editions", span=1, top=0)
-        self.editions = ttk.Treeview(frame, columns=("author", "narrator", "year", "source"), height=3, selectmode="browse")
+        editions = ttk.Frame(frame)
+        editions.grid(row=3, column=0, sticky="nsew")
+        editions.columnconfigure(0, weight=1)
+        editions.rowconfigure(0, weight=1)
+        self.editions = ttk.Treeview(editions, columns=("author", "narrator", "year", "source"), height=3, selectmode="browse")
         for column, text, width in (("#0", "Edition", 260), ("author", "Author", 160), ("narrator", "Narrator", 160), ("year", "Year", 64), ("source", "Source", 110)):
             self.editions.heading(column, text=text, anchor="w")
             self.editions.column(column, width=t.px(width), stretch=column == "#0")
-        self.editions.grid(row=3, column=0, sticky="nsew")
+        self.editions.grid(row=0, column=0, sticky="nsew")
+        self.scrolled(editions, self.editions)
         self.editions.bind("<<TreeviewSelect>>", lambda _e: self.apply_edition())
 
         self.section(frame, 4, "Book details", span=1)
@@ -578,20 +683,21 @@ class App(ttk.Frame):
                 widget = ttk.Entry(form, textvariable=var, width=12)
             self.field_entries[key] = self.labelled(form, i // 3, label, widget, column=(i % 3) * 2)
             self.field_vars[key] = var
+            var.trace_add("write", lambda *_a: self.schedule_preview())
             if key in ("title", "author", "series"):
                 widget.bind("<KeyRelease>", lambda _e: self.schedule_dup_check(), add="+")
-        desc_row = (len(REVIEW_FIELDS) + 2) // 3
+        notes_row = (len(REVIEW_FIELDS) - 1) // 3  # Notes fills the rest of the last row of fields
+        desc_row = notes_row + 1
+        self.notes_var = tk.StringVar()
+        ttk.Label(form, text="Notes").grid(row=notes_row, column=2, sticky="w", padx=(t.px(18), t.px(10)), pady=t.px(3))
+        self.notes_entry = ttk.Entry(form, textvariable=self.notes_var)
+        self.notes_entry.grid(row=notes_row, column=3, columnspan=3, sticky="ew", pady=t.px(3))
         ttk.Label(form, text="Description").grid(row=desc_row, column=0, sticky="nw", padx=(0, t.px(10)), pady=(t.px(7), t.px(3)))
         self.description = tk.Text(form, height=3, wrap="word", undo=True)
         t.text(self.description, field=True)
         self.description.grid(row=desc_row, column=1, columnspan=5, sticky="ew", pady=t.px(3))
         # Tab moves on as in the other fields; Return adds a line here instead of publishing (see on_return).
         self.description.bind("<Tab>", lambda e: (e.widget.tk_focusNext().focus_set(), "break")[1])
-        notes_row = desc_row + 1
-        self.notes_var = tk.StringVar()
-        ttk.Label(form, text="Notes").grid(row=notes_row, column=0, sticky="w", padx=(0, t.px(10)), pady=t.px(3))
-        self.notes_entry = ttk.Entry(form, textvariable=self.notes_var)
-        self.notes_entry.grid(row=notes_row, column=1, columnspan=5, sticky="ew", pady=t.px(3))
 
         self.dup_panel, self.dup_notice = self.panel(frame)
         self.dup_panel.bar.configure(background=C["error"])
@@ -606,8 +712,8 @@ class App(ttk.Frame):
         thread_row.pack(fill="x", pady=(0, t.px(4)))
         ttk.Radiobutton(thread_row, text="Start a new release thread on", variable=self.target_var, value="thread", command=self.update_preview).pack(side="left")
         self.review_board_var = tk.StringVar()
-        self.review_board_box = ttk.Combobox(thread_row, textvariable=self.review_board_var, state="readonly", width=36)
-        self.review_board_box.pack(side="left", padx=(t.px(10), 0))
+        self.review_board_box = ttk.Combobox(thread_row, textvariable=self.review_board_var, state="readonly")
+        self.review_board_box.pack(side="left", fill="x", expand=True, padx=(t.px(10), 0))
         self.review_board_box.bind("<<ComboboxSelected>>", lambda _e: (self.target_var.set("thread"), self.update_preview()))
 
         reply = ttk.Frame(target)
@@ -622,18 +728,19 @@ class App(ttk.Frame):
         self.open_dup_button.pack(side="left")
         self.open_dup_button.state(["disabled"])
 
-        preview, self.subject = self.panel(frame)
-        preview.grid(row=9, column=0, sticky="ew", pady=t.px(10))
-        actions = ttk.Frame(frame)
-        actions.grid(row=10, column=0, sticky="ew")
+        # The preview and the buttons stay in view while the form scrolls.
+        preview, self.subject = self.panel(screen)
+        preview.grid(row=1, column=0, sticky="ew", pady=t.px(10))
+        actions = ttk.Frame(screen)
+        actions.grid(row=2, column=0, sticky="ew")
         ttk.Button(actions, text="Check post", command=self.update_preview).pack(side="left")
         ttk.Button(actions, text="Check duplicates", command=self.check_duplicates_now).pack(side="left", padx=(t.px(8), 0))
         self.review_buttons = ttk.Frame(actions)
         self.review_buttons.pack(side="right")
         self.confirm_button = ttk.Button(self.review_buttons, text="Upload and publish", style="Primary.TButton", command=self.confirm)
         self.queue_button = ttk.Button(self.review_buttons, text="Add to queue", command=lambda: self.confirm(start=False))
-        self.skip_button = ttk.Button(self.review_buttons, text="Skip book", command=self.next_book)
-        return frame
+        self.skip_button = ttk.Button(self.review_buttons, text="Skip book", command=self.skip_book)
+        return screen
 
     def update_review_buttons(self):
         """In a folder of books, queue each one; the last review offers to start everything queued."""
@@ -651,9 +758,6 @@ class App(ttk.Frame):
             self.queue_button.pack(side="right", padx=(0, gap))
         if self.batch_total:
             self.skip_button.pack(side="right", padx=(0, gap))
-
-    def review_primary(self):
-        self.confirm(start=not self.batch)
 
     def render_duplicates(self, duplicates: list[dict]):
         if self.review_data is not None:
@@ -735,19 +839,27 @@ class App(ttk.Frame):
 
         self.worker.run(self.app.find_duplicates, title, author, series, done=done, failed=failed)
 
-    def review_done(self, review):
+    def review_done(self, review, separate=False):
+        self.reading = False
+        if separate:
+            self.return_to_folder()
         self.review_data = review
+        self.filled = {}
         self.last_dup_query = None
         audio = review["audio"]
         chapters = review["measured"].get("chapters")
         chap_text = f" · {chapters} chapters" if chapters else ""
         place = f"Book {self.batch_total - len(self.batch)} of {self.batch_total} · " if self.batch_total else ""
+        if separate:
+            place = f"Separate book, then back to your folder ({len(self.batch)} left) · "
         self.summary.configure(text=f"{place}{audio['format']} · {audio['tracks']} file(s){chap_text} · {duration_text(audio['duration'])} · "
                                     f"{media.human_size(audio['size'])}")
         self.editions.delete(*self.editions.get_children())
         self.editions.insert("", "end", iid="none", text="None of these (use file tags and my entries)")
         for i, s in enumerate(review["suggestions"]):
             self.editions.insert("", "end", iid=str(i), text=s.get("title", ""), values=(s.get("author", ""), s.get("narrator", ""), s.get("year", ""), s.get("source", "")))
+        self.editions.configure(height=min(5, max(3, len(review["suggestions"]) + 1)))
+        self.screens["Review"].canvas.yview_moveto(0)
         choice = "0" if len(review["suggestions"]) == 1 else "none"
         self.editions.selection_set(choice)
         self.review_boards = board_choices(review.get("boards") or [])
@@ -778,14 +890,18 @@ class App(ttk.Frame):
         fields = dict(self.review_data["fields"])
         index = self.chosen_index()
         chosen = self.review_data["suggestions"][index] if index >= 0 else {}
+        fresh = not self.filled  # a new book; after that, a field that no longer holds what the app put there was edited
         for key, var in self.field_vars.items():
             raw = fields.get(key) or str(chosen.get(key) or "")
-            if key == "abridged":
-                var.set(ABRIDGED_TO_LABEL.get(raw, ABRIDGED_TO_LABEL["No"]))
-            else:
-                var.set(raw)
-        self.description.delete("1.0", "end")
-        self.description.insert("1.0", fields.get("description") or str(chosen.get("description") or ""))
+            value = ABRIDGED_TO_LABEL.get(raw, ABRIDGED_TO_LABEL["No"]) if key == "abridged" else raw
+            if fresh or var.get() == self.filled[key]:
+                var.set(value)
+                self.filled[key] = value
+        text = (fields.get("description") or str(chosen.get("description") or "")).strip()
+        if fresh or self.description.get("1.0", "end").strip() == self.filled["description"]:
+            self.description.delete("1.0", "end")
+            self.description.insert("1.0", text)
+            self.filled["description"] = text
         conflicts = uploader.Uploader.conflicts(fields, chosen)
         if conflicts:
             self.say("The file tags disagree with this edition for: " + ", ".join(conflicts) + ". The file tags are kept; edit them if needed.")
@@ -811,7 +927,21 @@ class App(ttk.Frame):
     def field_error(self, error: uploader.UploaderError) -> None:
         self.fail(error, self.field_entries["author"] if "author" in str(error).lower() else self.duplicate_box)
 
-    def update_preview(self):
+    def schedule_preview(self):
+        """Check the post again once typing pauses; the old preview goes at once, since it no longer matches."""
+        if not self.review_data:
+            return
+        if self.preview_timer:
+            self.root.after_cancel(self.preview_timer)
+        self.preview_seq += 1  # an answer still on its way is for the old fields
+        self.subject.configure(text="Checking the forum post…")
+        self.preview_timer = self.root.after(750, lambda: self.update_preview(quiet=True))
+
+    def update_preview(self, quiet: bool = False):
+        """Show the post as the forum would title it. Quiet checks report in the preview and leave the focus alone."""
+        if self.preview_timer:
+            self.root.after_cancel(self.preview_timer)
+            self.preview_timer = None
         if not self.review_data:
             return
         if self.worker.busy:
@@ -823,12 +953,23 @@ class App(ttk.Frame):
         try:
             fields, discussion, board = self.fields()
         except uploader.UploaderError as exc:
-            self.field_error(exc)
+            self.subject.configure(text=str(exc))
+            if not quiet:
+                self.field_error(exc)
             return
         self.subject.configure(text="Checking the forum post…")
-        self.worker.run(self.app.preview, self.review_data, fields, discussion, board,
-                        done=lambda r: self.subject.configure(text=f"Subject: {r['subject']}\nDestination: {self.destination_text(r['destination'])}"),
-                        failed=self.fail)
+        seq = self.preview_seq = self.preview_seq + 1
+
+        def done(result):
+            if seq == self.preview_seq:
+                self.subject.configure(text=f"Subject: {result['subject']}\nDestination: {self.destination_text(result['destination'])}")
+
+        def failed(error):
+            if seq == self.preview_seq:
+                self.subject.configure(text="The post could not be checked. Press Check post to try again.")
+                self.fail(error)
+
+        self.worker.run(self.app.preview, self.review_data, fields, discussion, board, done=done, failed=failed)
 
     @staticmethod
     def destination_text(destination: dict) -> str:
@@ -838,7 +979,7 @@ class App(ttk.Frame):
 
     def confirm(self, start: bool = True):
         """Save the reviewed book as a queued job; with start, run the queue, which handles every queued book in turn."""
-        if not self.review_data or self.creating:
+        if not self.review_data or self.wait_for_book():
             return
         try:
             fields, discussion, board = self.fields()
@@ -855,13 +996,18 @@ class App(ttk.Frame):
             ):
                 return
         self.creating = True
+        reviewed = {Path(f).resolve() for f in self.review_data["files"]}
         self.say("Preparing the job…", "busy")
 
         def created(job):
             self.creating = False
             self.review_data = None
             self.job_id = job["id"]
+            if {Path(f).resolve() for f in self.files.get_children()} == reviewed:  # not another book entered meanwhile
+                self.title_var.set("")
+                self.files.delete(*self.files.get_children())
             if start:
+                self.leave_folder()
                 self.start_queue()
                 self.show("Jobs")
             elif self.batch_total:
@@ -882,21 +1028,23 @@ class App(ttk.Frame):
         t = self.theme
         frame = ttk.Frame(self.body)
         frame.columnconfigure(0, weight=1)
-        frame.rowconfigure(6, weight=1)
+        frame.rowconfigure(1, weight=1)
+        frame.rowconfigure(6, weight=3)
         top = ttk.Frame(frame)
         top.grid(row=0, column=0, sticky="ew")
         ttk.Label(top, text="Jobs", style="Title.TLabel").pack(side="left")
         self.start_button = ttk.Button(top, text="Start queue", style="Primary.TButton", command=self.start_queue)
         box = ttk.Frame(frame)
-        box.grid(row=1, column=0, sticky="ew", pady=(t.px(10), 0))
+        box.grid(row=1, column=0, sticky="nsew", pady=(t.px(10), 0))
         box.columnconfigure(0, weight=1)
+        box.rowconfigure(0, weight=1)
         self.job_list = ttk.Treeview(box, columns=("status", "updated"), height=5, selectmode="browse")
         for column, text, width in (("#0", "Release", 430), ("status", "Status", 300), ("updated", "Updated", 110)):
             self.job_list.heading(column, text=text, anchor="w")
             self.job_list.column(column, width=t.px(width), stretch=column == "#0")
         self.job_list.tag_configure("attention", foreground=C["error"])
         self.job_list.tag_configure("done", foreground=C["muted"])
-        self.job_list.grid(row=0, column=0, sticky="ew")
+        self.job_list.grid(row=0, column=0, sticky="nsew")
         self.scrolled(box, self.job_list)
         self.job_list.bind("<<TreeviewSelect>>", self.select_job)
         self.job_title = ttk.Label(frame, text="", style="Strong.TLabel", wraplength=t.px(920), justify="left")
@@ -1075,10 +1223,12 @@ class App(ttk.Frame):
         except uploader.UploaderError as exc:
             self.fail(exc)
 
-    def run_job(self, fn):
+    def run_job(self, fn, job_id: str | None = None):
+        """Run fn on a job. A dialog passes the job it was opened for, since the selection can change behind it."""
+        job_id = job_id or self.job_id
         self.say("Working…", "busy")
-        self.working_on = self.job_id
-        self.worker.run(fn, self.job_id, done=self.job_step, failed=self.job_failed)
+        self.working_on = job_id
+        self.worker.run(fn, job_id, done=self.job_step, failed=self.job_failed)
         self.refresh_jobs()
 
     def start_queue(self):
@@ -1101,35 +1251,40 @@ class App(ttk.Frame):
         self.fail(error)
 
     def remove_job(self):
+        job_id = self.job_id
         if messagebox.askyesno("Remove from queue", "Remove this book from the queue?\n\nNothing has been uploaded for it yet."):
-            self.run_job(self.app.discard)
+            self.run_job(self.app.discard, job_id)
 
     def stop_upload(self):
         if messagebox.askyesno("Stop upload", "Stop the local upload?\n\nArticles the server already accepted stay posted and cannot be withdrawn from here."):
             self.app.cancel()
 
     def verify_nzb(self):
+        job_id = self.job_id
         path = filedialog.askopenfilename(title="Choose an NZB", filetypes=[("NZB", "*.nzb")])
         if not path:
             return
         from_index = messagebox.askyesno("Where did this NZB come from?",
                                          "Did you download this NZB from a search on an independent index, such as Binsearch?\n\n"
                                          "Answer No for an NZB from your own upload. It can confirm the files exist, but not that readers can find them.")
-        self.run_job(lambda j: self.app.check_nzb(j, Path(path), from_index))
+        self.run_job(lambda j: self.app.check_nzb(j, Path(path), from_index), job_id)
 
     def upload_again(self):
+        job_id = self.job_id
         if messagebox.askyesno("Upload again", "Post a second copy under a new release identifier?\n\nOnly do this after checking that the first upload is not on the index."):
-            self.run_job(self.app.retry_upload)
+            self.run_job(self.app.retry_upload, job_id)
 
     def change_board(self):
+        job_id = self.job_id
+
         def load():
             forum = self.app.forum()
             return forum.ok(forum.request("GET", "/capabilities"), "Loading boards").get("boards", [])
 
         self.say("Loading boards…", "busy")
-        self.worker.run(load, done=self.choose_board, failed=self.fail)
+        self.worker.run(load, done=lambda boards: self.choose_board(boards, job_id), failed=self.fail)
 
-    def choose_board(self, boards):
+    def choose_board(self, boards, job_id):
         if not boards:
             self.say("This forum account has no boards open to publishing. Ask a moderator or admin for publishing access.", "error")
             return
@@ -1142,6 +1297,8 @@ class App(ttk.Frame):
         top.bind("<Escape>", lambda _e: top.destroy())
         var = tk.StringVar()
         ttk.Label(top, text="Change board", style="Strong.TLabel").pack(anchor="w")
+        job = self.app.store.get(job_id)
+        ttk.Label(top, text=job["data"].get("subject") or job["title"], wraplength=t.px(420), justify="left").pack(anchor="w", pady=(t.px(4), 0))
         ttk.Label(top, text="The forum refused this board. Publish the same upload on:", style="Muted.TLabel").pack(anchor="w", pady=(t.px(4), t.px(10)))
         box = ttk.Combobox(top, textvariable=var, values=list(choices), state="readonly", width=40)
         box.pack(fill="x")
@@ -1150,7 +1307,7 @@ class App(ttk.Frame):
         def publish():
             slug = choices[var.get()]  # read on the Tk thread; the worker must not touch Tk variables
             top.destroy()
-            self.run_job(lambda j: self.app.retarget(j, slug, None))
+            self.run_job(lambda j: self.app.retarget(j, slug, None), job_id)
 
         buttons = ttk.Frame(top)
         buttons.pack(fill="x", pady=(t.px(16), 0))
@@ -1158,6 +1315,8 @@ class App(ttk.Frame):
         button.pack(side="right")
         ttk.Button(buttons, text="Cancel", command=top.destroy).pack(side="right", padx=(0, t.px(8)))
         box.bind("<<ComboboxSelected>>", lambda _e: button.state(["!disabled"]))
+        top.wait_visibility()
+        top.grab_set()  # the main window waits, so the job list stays on this job
 
     def tick(self):
         """Refresh the jobs, and run index checks and retries that have come due while the app is open."""
@@ -1165,7 +1324,7 @@ class App(ttk.Frame):
             self.refresh_jobs()
         if not self.worker.busy:
             if self.preview_wanted and self.current == "Review":
-                self.update_preview()
+                self.update_preview(quiet=True)
             elif time.time() >= self.hold_until and self.app.due_jobs():
                 self.worker.run(self.app.run_queue, done=self.queue_done, failed=self.queue_failed)
         self.root.after(1000, self.tick)

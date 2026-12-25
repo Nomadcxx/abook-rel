@@ -56,9 +56,9 @@ jobs:
       - name: Tests against the bundled tools
         if: matrix.target == 'linux'
         run: |
-          sudo apt-get update && sudo apt-get install -y ffmpeg
+          sudo apt-get update && sudo apt-get install -y ffmpeg xvfb
           chmod +x bundle/tools/*
-          PATH="$PWD/bundle/tools:$PATH" ABOOK_NYUU="$PWD/bundle/tools/nyuu" python -m unittest discover -p 'test_*.py'
+          PATH="$PWD/bundle/tools:$PATH" ABOOK_NYUU="$PWD/bundle/tools/nyuu" xvfb-run -a python -m unittest discover -p 'test_*.py'
       - run: pyinstaller --noconfirm packaging/abook-uploader.spec
       - name: Add the tools and licenses, check them and pack
         run: |

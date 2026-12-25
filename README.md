@@ -83,7 +83,7 @@ Your keys and passwords go into the keyring. The app never writes them to a file
 
    ![New release](docs/img/new-release.png)
 
-2. **Review** reads the file tags and looks the book up. Pick the edition that matches (or "None of these"), fix anything wrong under **Book details**, and add a description. Under **Where to post**, pick the board for a new thread, or open and reply to an existing thread if the duplicate check finds a match. **Check post** shows the subject the forum will use, and **Check duplicates** re-checks the catalogue after edits.
+2. **Review** reads the file tags and looks the book up. Pick the edition that matches (or "None of these"), fix anything wrong under **Book details**, and add a description. What you type stays if you pick a different edition. Under **Where to post**, pick the board for a new thread, or open and reply to an existing thread if the duplicate check finds a match. **Check post** shows the subject the forum will use, and **Check duplicates** re-checks the catalogue after edits.
 
    ![Review](docs/img/review.png)
 
@@ -91,7 +91,7 @@ Your keys and passwords go into the keyring. The app never writes them to a file
 
 ### Posting several books
 
-Give each book its own folder, and put those folders inside one folder. On **New release**, press **Add a folder of books…** and pick the outer folder. The app shows each book's review in turn, titled by its folder name, so check the title. Press **Add to queue** for each book, or **Skip book**. On the last one, **Upload and publish all** starts the queue, and the app uploads and posts the books one after another.
+Give each book its own folder, and put those folders inside one folder. On **New release**, press **Add a folder of books…** and pick the outer folder. The app shows each book's review in turn, titled by its folder name, so check the title. Press **Add to queue** for each book, or **Skip book**. On the last one, **Upload and publish all** starts the queue, and the app uploads and posts the books one after another. You can add a separate book partway through: review it, and the app goes back to the folder.
 
 ![Reviewing a folder of books](docs/img/folder-review.png)
 
