@@ -59,6 +59,7 @@ INDEX_ALERT = (f"No index has listed this release {INDEX_ALERT_HOURS} hours afte
 STATES = ("draft", "prepared", "uploading", "upload_uncertain", "waiting_index", "ready", "publishing",
           "published", "pending_approval", "paused", "error")
 DONE_STATES = ("published", "pending_approval")
+PARKED_NOTE = "Parked, not public yet. Open the forum post and move the thread to a release board when it's ready."
 # States whose next_check_at schedules work the runner does on its own.
 CHECK_STATES = ("waiting_index", "publishing", *DONE_STATES)
 SECRET_SETTINGS = ("forum_key", "usenet_password", "nzbindex_key")
@@ -581,6 +582,7 @@ class Uploader:
                 "title": str(d.get("title") or ""),
                 "url": str(d.get("url") or f"{base_url}/d/{slug}"),
                 "board": board_name,
+                "parked": isinstance(board, dict) and bool(board.get("parking")),
                 "narrator": str(d.get("narrator") or ""),
                 "format": str(d.get("format") or ""),
                 "year": str(d.get("year") or ""),
@@ -1035,6 +1037,8 @@ class Uploader:
             if caps.status == 200 and caps.body.get("accountId") != data["account"]:
                 return self.store.save(job, "error", "The forum key belongs to a different account than this job")
             request = data["manifest"]["forumRequest"]
+            if caps.status == 200:
+                data["parked"] = any(b.get("parking") and b["slug"] == request["destination"].get("boardSlug") for b in caps.body.get("boards", []))
             body = {"destination": request["destination"],
                     "release": {**request["release"], "searchString": self._secret(job, "search"), "password": self._secret(job, "password")}}
         except ConnectionError:
@@ -1130,6 +1134,8 @@ def describe(job: dict) -> str:
         lines.append(f"  Next check: {iso(job['next_check_at'])}")
     if receipt := data.get("receipt"):
         lines.append(f"  Forum post: {receipt.get('url')} ({receipt.get('moderation')})")
+        if data.get("parked"):
+            lines.append(f"  Note: {PARKED_NOTE}")
     if index_overdue(job):
         lines.append(f"  Attention: {INDEX_ALERT}")
     if index_pending(job):
@@ -1216,7 +1222,7 @@ def run_queue(app: Uploader, wait: bool) -> int:
 
 
 def format_duplicate(dup: dict) -> str:
-    bits = [b for b in (dup.get("board"), dup.get("narrator") and f"Read by {dup['narrator']}", dup.get("format"), dup.get("year")) if b]
+    bits = [b for b in (dup.get("board"), dup.get("parked") and "parked, not public", dup.get("narrator") and f"Read by {dup['narrator']}", dup.get("format"), dup.get("year")) if b]
     extra = f" [{', '.join(bits)}]" if bits else ""
     return f"#{dup['id']}  {dup['title']}{extra}\n    {dup.get('url', '')}".rstrip()
 

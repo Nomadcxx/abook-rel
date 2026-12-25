@@ -117,6 +117,7 @@ If no index lists the release within 6 hours, the job turns red. Check Binsearch
 | Published · not on an index yet | See "After it's posted" above. |
 | Stopped with an error | The forum refused the board. **Change board…** posts the same upload somewhere else. |
 | Publishing on the forum, key rejected | Your key expired or you revoked it. Make a new key on the same account, paste it into Setup and press **Publish now**. The app resends the same post and never posts twice. |
+| Parked, not public yet | You posted to a Book Post Parking board. Press **Open forum post**, finish the thread, then use **Move** in the thread tools to put it on a release board. |
 | Published, waiting for moderator approval | Nothing to do. A moderator approves it. |
 
 **Stop upload** ends the upload on your computer. Articles the server already took stay posted.

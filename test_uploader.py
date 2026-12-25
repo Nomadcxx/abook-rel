@@ -25,6 +25,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import desktop  # noqa: E402
 import media  # noqa: E402
 import uploader  # noqa: E402
 import usenet  # noqa: E402
@@ -385,6 +386,7 @@ class FakeForum:
                              "year": "2020", "publisher": "Tantor Audio", "abridged": "No", "tags": "Sci-Fi",
                              "coverUrl": "https://covers.invalid/1.jpg", "audibleAsin": "B000000001", "source": "test"}]
         self.moderation = "published"
+        self.parking = []
         self.scopes = ["catalogue:read", "releases:publish"]
 
     def request(self, method, path, *, query=None, body=None, headers=None):
@@ -393,7 +395,7 @@ class FakeForum:
             return uploader.ForumResponse(self.key_status, {"error": {"code": "invalid_key", "message": "bad key"}})
         if path == "/capabilities":
             return uploader.ForumResponse(200, {"accountId": self.account, "scopes": self.scopes,
-                                                "boards": [{"slug": "fiction", "name": "Fiction"}, {"slug": "horror", "name": "Horror"}]})
+                                                "boards": [{"slug": "fiction", "name": "Fiction"}, {"slug": "horror", "name": "Horror"}, *self.parking]})
         if path == "/books":
             q = query or {}
             items = list(self.catalogue)
@@ -852,6 +854,14 @@ class DuplicateCheckTest(WorkflowBase):
         none = self.app.find_duplicates("Completely Different Book", "Brandon Sanderson")
         self.assertEqual(none, [])
 
+    def test_a_parked_duplicate_is_marked(self):
+        parked = {"id": 700, "slug": "700-x", "title": "Ada Writer - Parked Book", "board": {"slug": "parking-7", "name": "Book Post Parking", "parking": True}}
+        hits = self.app.find_duplicates("Parked Book", "Ada Writer", seed=[parked])
+        self.assertTrue(hits[0]["parked"])
+        self.assertIn("not public", desktop.duplicate_label(hits[0]))
+        listed = self.app.find_duplicates("The Way of Kings", "Brandon Sanderson")
+        self.assertNotIn("not public", desktop.duplicate_label(listed[0]))
+
     def test_cli_check_dupes_returns_exit_code_and_json(self):
         buf = io.StringIO()
         with mock.patch.object(uploader, "data_dir", return_value=self.dir / "home"), \
@@ -953,6 +963,38 @@ class PublishOnUploadTest(WorkflowBase):
         self.assertEqual(self.store.get(first["id"])["state"], "published")
         keys = [c["headers"]["Idempotency-Key"] for c in self.publishes()]
         self.assertEqual((len(keys), len(set(keys))), (3, 2), "the throttled post is retried with its own key")
+
+    def test_a_release_posted_to_parking_says_it_is_not_public(self):
+        self.forum.parking = [{"slug": "parking-7", "name": "Book Post Parking", "parking": True}]
+        job = self.app.start(self.prepared(choose=0, board="parking-7")["id"])
+        self.assertEqual((job["state"], job["data"]["parked"]), ("published", True))
+        self.assertEqual(self.publishes()[0]["body"]["destination"], {"boardSlug": "parking-7"})
+        self.assertIn(uploader.PARKED_NOTE, uploader.describe(job))
+        self.assertTrue(desktop.job_status(job).startswith("Parked, not public yet"))
+        self.assertIn("not public", next(iter(desktop.board_choices(self.forum.parking))))
+
+        public = self.app.start(self.prepared(choose=0)["id"])
+        self.assertFalse(public["data"]["parked"])
+        self.assertNotIn(uploader.PARKED_NOTE, uploader.describe(public))
+        self.assertTrue(desktop.job_status(public).startswith("Published"))
+
+    def test_a_parked_post_waiting_for_approval_says_both(self):
+        self.forum.parking = [{"slug": "parking-7", "name": "Book Post Parking", "parking": True}]
+        self.forum.moderation = "pending_approval"
+        job = self.app.start(self.prepared(choose=0, board="parking-7")["id"])
+        self.assertEqual(job["state"], "pending_approval")
+        self.assertIn("approval", desktop.job_status(job))
+        self.assertIn("not public", desktop.job_status(job))
+
+    def test_losing_access_to_a_parking_board_lets_the_job_move_without_a_second_upload(self):
+        self.forum.parking = [{"slug": "parking-7", "name": "Book Post Parking", "parking": True}]
+        job = self.prepared(choose=0, board="parking-7")
+        self.forum.parking = []
+        self.forum.reject_next_publish = (403, "destination_forbidden")
+        job = self.app.start(job["id"])
+        self.assertEqual((job["state"], job["data"]["rejected"]["code"]), ("error", "destination_forbidden"))
+        job = self.app.retarget(job["id"], "horror", None)
+        self.assertEqual((job["state"], job["data"]["parked"], len(self.nyuu_runs())), ("published", False, 1))
 
     def test_discard_removes_only_a_job_that_has_not_uploaded(self):
         job = self.prepared(choose=0)

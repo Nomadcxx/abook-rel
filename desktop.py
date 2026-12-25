@@ -108,11 +108,11 @@ def duration_text(seconds: float) -> str:
 
 
 def board_choices(boards: list[dict]) -> dict[str, str]:
-    return {f"{b['name']} ({b['slug']})": b["slug"] for b in boards}
+    return {f"{b['name']} ({b['slug']})" + (" · not public" if b.get("parking") else ""): b["slug"] for b in boards}
 
 
 def duplicate_label(dup: dict) -> str:
-    bits = [b for b in (dup.get("board"), dup.get("narrator") and f"Read by {dup['narrator']}", dup.get("format")) if b]
+    bits = [b for b in (dup.get("board"), dup.get("parked") and "parked, not public", dup.get("narrator") and f"Read by {dup['narrator']}", dup.get("format")) if b]
     extra = f" · {' · '.join(bits)}" if bits else ""
     return f"{dup.get('title')} (#{dup.get('id')}{extra})"
 
@@ -131,8 +131,14 @@ def needs_attention(job: dict) -> bool:
     return job["state"] in ATTENTION or uploader.index_overdue(job) or stopped
 
 
+def state_text(job: dict) -> str:
+    if job["data"].get("parked") and job["state"] in DONE_STATES:
+        return "Parked, not public yet" + (" · waiting for moderator approval" if job["state"] == "pending_approval" else "")
+    return STATE_TEXT.get(job["state"], job["state"])
+
+
 def job_status(job: dict) -> str:
-    text = STATE_TEXT.get(job["state"], job["state"])
+    text = state_text(job)
     if uploader.index_pending(job):
         if uploader.index_overdue(job) or not job["next_check_at"]:
             return text + " · not on an index yet"
@@ -987,7 +993,7 @@ class App(ttk.Frame):
             line.configure(background=C["good" if current is None or i <= current else "rule"])
         busy = self.worker.busy and self.job_id in (self.working_on, self.app.active_job)
         working = busy and BUSY_TEXT.get(state)
-        headline = working or STATE_TEXT.get(state, state)
+        headline = working or state_text(job)
         detail = job.get("reason")
         if uploader.index_pending(job):
             if uploader.index_overdue(job):
@@ -1002,6 +1008,8 @@ class App(ttk.Frame):
             text = f"{headline} — {detail}" + ("" if detail.endswith((".", "!", "?")) else ".")
         else:
             text = headline + "."
+        if job["data"].get("parked") and state in DONE_STATES:
+            text += " Open the forum post and move the thread to a release board when it's ready."
         if state == "waiting_index" and job.get("next_check_at"):
             text += f" Next check {time.strftime('%H:%M', time.localtime(job['next_check_at']))}."
         self.job_reason.configure(text=text)
