@@ -59,6 +59,11 @@ jobs:
           sudo apt-get update && sudo apt-get install -y ffmpeg xvfb
           chmod +x bundle/tools/*
           PATH="$PWD/bundle/tools:$PATH" ABOOK_NYUU="$PWD/bundle/tools/nyuu" xvfb-run -a python -m unittest discover -p 'test_*.py'
+      - name: Tests on Windows against the bundled tools
+        if: matrix.target == 'windows'
+        run: |
+          choco install ffmpeg -y --no-progress >/dev/null
+          PATH="$PWD/bundle/tools:$PATH" ABOOK_NYUU="$(pwd -W)/bundle/tools/nyuu.exe" python -m unittest discover -p 'test_*.py'
       - run: pyinstaller --noconfirm packaging/abook-uploader.spec
       - name: Add the tools and licenses, check them and pack
         run: |

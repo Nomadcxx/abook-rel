@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import socketserver
 import subprocess
 import sys
@@ -66,7 +67,13 @@ def tone(path: Path, seconds: float = 2, rate: int = 44100, tags: dict | None = 
 class MediaTest(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, self.dir)
+        self.addCleanup(shutil.rmtree, self.dir, os.name == "nt")  # a stopped stand-in can hold its folder on Windows
+
+    def test_accented_tags_and_file_names_survive(self):
+        with tempfile.TemporaryDirectory() as folder:
+            book = tone(Path(folder) / "José – Träume.m4b", 2, tags={"album": "Träume – Où?", "artist": "José Ángel", "composer": "Łukasz Čapek"})
+            tags = media.probe(book).tags
+        self.assertEqual((tags["album"], tags["artist"], tags["composer"]), ("Träume – Où?", "José Ángel", "Łukasz Čapek"))
 
     def test_clean_m4b_with_chapters_and_clean_publisher(self):
         book = tone(self.dir / "book.m4b", 4, chapters=3, tags={
@@ -128,8 +135,16 @@ class MediaTest(unittest.TestCase):
             with self.subTest(files=[f.name for f in files]), self.assertRaises(media.MediaError):
                 media.inspect(files)
 
+    def test_read_only_audio_is_packed_and_stays_read_only(self):
+        book = tone(self.dir / "book.m4b", 2)
+        book.chmod(0o444)
+        self.addCleanup(book.chmod, 0o644)
+        media.package(media.inspect([book]), self.dir, media.new_identifier(), media.new_password())
+        self.assertFalse((self.dir / "stage").exists())
+        self.assertFalse(book.stat().st_mode & 0o222)
+
     def test_package_parity_and_password_stays_off_argv(self):
-        book = tone(self.dir / "Book: Part 1.m4b", 2)
+        book = tone(self.dir / ("Book; Part 1.m4b" if os.name == "nt" else "Book: Part 1.m4b"), 2)  # no colons in Windows names
         audio = media.inspect([book])
         identifier, password = media.new_identifier(), media.new_password()
         seen = []
@@ -454,11 +469,14 @@ class FakeIndex:
 class WorkflowBase(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, self.dir)
+        self.addCleanup(shutil.rmtree, self.dir, os.name == "nt")  # a stopped stand-in can hold its folder on Windows
         self.book = tone(self.dir / "book.m4b", 3, tags={"album": "Synthetic Book", "artist": "Ada Writer", "composer": "Sam Reader"})
-        nyuu = self.dir / "nyuu"
+        nyuu = self.dir / ("nyuu.py" if os.name == "nt" else "nyuu")
         nyuu.write_text(FAKE_NYUU)
         nyuu.chmod(0o755)
+        if os.name == "nt":  # Windows runs no script by its first line
+            nyuu = self.dir / "nyuu.cmd"
+            nyuu.write_text(f'@"{sys.executable}" "%~dp0nyuu.py" %*\n')
         self.log = self.dir / "nyuu.log"
         os.environ["FAKE_NYUU_LOG"] = str(self.log)
         os.environ.pop("FAKE_NYUU_MODE", None)
@@ -528,8 +546,9 @@ class WorkflowTest(WorkflowBase):
         self.assertNotIn(SECRET_USER, json.dumps(run["argv"]))
         self.assertFalse(list((self.dir / "home").rglob("upload-*.json")), "the Nyuu config is removed")
         self.assertTrue(all(SECRET_PASS not in line and SECRET_USER not in line for line in self.store.get(job["id"])["data"]["log"]))
-        self.assertEqual(oct((self.dir / "home").stat().st_mode & 0o777), "0o700")
-        self.assertEqual(oct((self.dir / "home" / "jobs.sqlite").stat().st_mode & 0o777), "0o600")
+        if os.name != "nt":  # Windows protects the profile folder with access lists instead
+            self.assertEqual(oct((self.dir / "home").stat().st_mode & 0o777), "0o700")
+            self.assertEqual(oct((self.dir / "home" / "jobs.sqlite").stat().st_mode & 0o777), "0o600")
 
     def test_cleared_fields_stay_cleared_and_board_override_applies(self):
         self.forum.suggestions = [{
@@ -1195,6 +1214,20 @@ class NyuuFixtureTest(unittest.TestCase):
         proc = usenet.NyuuProcess(NYUU, work / "c.json", [work / f["name"] for f in files], [SECRET_PASS], work)
         code = proc.wait(120)
         return code, proc, work, files
+
+    def test_stop_ends_a_stalled_upload(self):
+        with socket.create_server(("127.0.0.1", 0)) as silent, tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            work = Path(folder)
+            (work / "tok.7z.001").write_bytes(b"x" * 1000)
+            config = usenet.nyuu_config(usenet.Server("127.0.0.1", silent.getsockname()[1], False, SECRET_USER, SECRET_PASS, 1),
+                                        group="alt.binaries.test", identifier="tok", msgid_prefix="p", nzb_path=work / "out.nzb", poster="t <t@t.invalid>")
+            usenet.write_private(work / "c.json", json.dumps(config))
+            process = usenet.NyuuProcess(NYUU, work / "c.json", [work / "tok.7z.001"], [], work)
+            time.sleep(2)
+            self.assertTrue(usenet.process_alive(process.pid))
+            process.stop()
+            process.wait(15)
+            self.assertFalse(usenet.process_alive(process.pid))
 
     def test_deterministic_message_ids_round_trip(self):
         server = NntpFixture()

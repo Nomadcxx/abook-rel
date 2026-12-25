@@ -2,7 +2,7 @@
 
 I wrote this app to take the fiddly parts out of posting a release on [abook.link](https://abook.link). You give it a book's audio files. It packs them into encrypted 7-Zip volumes with par2 recovery files, uploads them to Usenet with Nyuu, and posts the release thread on the forum under your account, with the search string and password filled in. You can queue a whole series and leave it running.
 
-The code lives at https://github.com/Nomadcxx/abook-rel. So far I've run it on Linux. Windows should work too; if it doesn't, tell me on IRC in #abook.link.
+The code lives at https://github.com/Nomadcxx/abook-rel. I use it on Linux. GitHub runs the full test suite on a Windows machine for every build, but I haven't posted a real book from Windows yet. If something breaks, tell me on IRC in #abook.link.
 
 ![The Jobs screen during an upload](docs/img/jobs-uploading.png)
 

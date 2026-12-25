@@ -126,11 +126,12 @@ def _norm_album(album: str) -> str:
 def run(argv: list[str], *, stdin: str | None = None, timeout: int = TOOL_TIMEOUT, cwd: Path | None = None) -> subprocess.CompletedProcess:
     """Run a tool without a shell. Output is captured and never echoed with secrets.
 
+    Output is read as UTF-8, which FFprobe writes on every system; Windows would otherwise use its local code page.
     Tools never see a console: on Windows a windowed app would otherwise open one for each call.
     """
     feed = {"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}
     try:
-        return subprocess.run(argv, **feed, capture_output=True, text=True, timeout=timeout, cwd=cwd, check=False,
+        return subprocess.run(argv, **feed, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout, cwd=cwd, check=False,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except FileNotFoundError as exc:
         raise MediaError(f"{Path(argv[0]).name} is not installed or not on PATH.") from exc
@@ -285,9 +286,11 @@ def package(audio: AudioSet, job_dir: Path, identifier: str, password: str, *, s
     for index, track in enumerate(audio.tracks, 1):
         target = stage / safe_name(index, len(audio.tracks), track.path)
         try:
+            if os.name == "nt" and not os.access(track.path, os.W_OK):
+                raise OSError("Windows cannot delete a link to a read-only file")
             os.link(track.path, target)
         except OSError:
-            shutil.copy2(track.path, target)
+            shutil.copyfile(track.path, target)  # the content only, so a read-only mark stays behind
         inputs.append({"name": target.name, "size": track.size, "sha256": sha256(target)})
 
     archive = out / f"{identifier}.7z"

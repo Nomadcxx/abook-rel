@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -26,6 +27,24 @@ def python_license() -> Path:
         if path.is_file():
             return path
     sys.exit(f"Python's LICENSE.txt is not under {base}")
+
+
+def opens_a_window(exe: Path) -> None:
+    """The windowed Windows build has no stdout, so its own window is the proof that it starts."""
+    import ctypes
+    process = subprocess.Popen([str(exe), "--prototype"])
+    try:
+        for _ in range(60):
+            if process.poll() is not None:
+                sys.exit(f"{exe.name} stopped with code {process.returncode}")
+            if ctypes.windll.user32.FindWindowW(None, "abook release uploader"):
+                print("the packaged app opened its window")
+                return
+            time.sleep(0.5)
+        sys.exit(f"{exe.name} opened no window")
+    finally:
+        process.kill()
+        process.wait()
 
 
 def main() -> None:
@@ -49,8 +68,9 @@ def main() -> None:
     if not all(found.values()) or found["nyuu"] != uploader.NYUU_VERSION:
         sys.exit("a bundled tool is missing or the wrong version")
     if os.name != "nt":
-        # The windowed Windows build has no stdout to print help to.
         subprocess.run([str(app / "abook-uploader"), "--help"], check=True, capture_output=True)
+    else:
+        opens_a_window(app / "abook-uploader.exe")
 
     fmt = "zip" if os.name == "nt" else "gztar"
     print(shutil.make_archive(str(dist / name), fmt, root_dir=dist, base_dir="abook-uploader"))

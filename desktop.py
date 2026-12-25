@@ -17,6 +17,8 @@ so no upstream source is copied.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import os
 import queue
 import threading
 import time
@@ -1330,10 +1332,19 @@ class App(ttk.Frame):
         self.root.after(1000, self.tick)
 
 
+def sharp_on_windows() -> None:
+    """Tell Windows the app scales itself; it would otherwise stretch the window and blur it at 125% and up."""
+    if os.name == "nt":
+        import ctypes
+        with contextlib.suppress(AttributeError, OSError):
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="abook release uploader")
     parser.add_argument("--prototype", action="store_true", help="simulated job states for review")
     args = parser.parse_args()
+    sharp_on_windows()
     root = tk.Tk()
     if args.prototype:
         import prototype
