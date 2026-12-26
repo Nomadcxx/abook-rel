@@ -9,6 +9,7 @@ index file may arrive later.
 from __future__ import annotations
 
 import collections
+import functools
 import html
 import json
 import os
@@ -23,6 +24,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from http.cookiejar import CookieJar
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,6 +36,11 @@ HTTP_TIMEOUT = 30
 NZBINDEX_API = "https://api.nzbindex.com/api"
 BINSEARCH_URL = "https://www.binsearch.info"
 NZBKING_URL = "https://www.nzbking.com"
+_NZBKING_ROW_RE = re.compile(r"<div class='search-result'>")
+_NZBKING_SUBJECT_RE = re.compile(r"<div class='search-subject'>(.*?)<br", re.DOTALL)
+_NZBKING_ID_RE = re.compile(r'<input\b(?=[^>]*\bname=["\']nzb["\'])[^>]*\bvalue=["\']([0-9a-f]{24})["\']')
+_NZBKING_FORM_RE = re.compile(r'<form\b[^>]*action="/signin/".*?</form>', re.DOTALL)
+_CSRF_RE = re.compile(r'name="csrfmiddlewaretoken" value="([^"]+)"')
 _BINSEARCH_TOKEN_RE = re.compile(r"^[A-Za-z0-9_=-]{8,128}$")
 _ROW_RE = re.compile(r"<tr\b[^>]*>(.*?)</tr>", re.IGNORECASE | re.DOTALL)
 _CHECKBOX_RE = re.compile(r'<input\b[^>]*type=["\']checkbox["\'][^>]*name=["\']([^"\']+)["\']|'
@@ -187,10 +194,11 @@ def message_ids(nzb: list[NzbFile]) -> dict[str, dict[str, str]]:
 
 # Indexes -----------------------------------------------------------------
 
-def _http_get(url: str, limit: int, accept: str) -> bytes:
-    request = urllib.request.Request(url, headers={"User-Agent": "abook-release-uploader/1", "Accept": accept})
+def _http_get(url: str, limit: int, accept: str, open_=None, data: bytes | None = None, headers: dict | None = None) -> bytes:
+    request = urllib.request.Request(url, data, {"User-Agent": "abook-release-uploader/1", "Accept": accept, **(headers or {})})
+    open_ = open_ or functools.partial(urllib.request.urlopen, context=ssl.create_default_context())
     try:
-        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT, context=ssl.create_default_context()) as response:
+        with open_(request, timeout=HTTP_TIMEOUT) as response:
             data = response.read(limit + 1)
     except urllib.error.HTTPError as exc:
         if exc.code == 429 or exc.code == 503:
@@ -247,9 +255,70 @@ def binsearch_url(identifier: str, group: str, base: str = BINSEARCH_URL) -> str
 
 
 def nzbking_url(identifier: str, group: str) -> str:
-    """NZBKing search link for the uploader's browser. NZBKing needs a sign-in for NZBs and blocks scripts, so the app
-    never queries it."""
+    """NZBKing search link for an upload token in the release group."""
     return f"{NZBKING_URL}/search/?" + urllib.parse.urlencode({"q": f'"{identifier}"', "gr": group})
+
+
+class NzbKing:
+    """NZBKing client. Searching is public, but NZBs need a free account, so it signs in only once a release is listed."""
+
+    name = "NZBKing"
+
+    def __init__(self, username: str, password: str, fetch=None):
+        self.username, self.password = username, password
+        self.rejected = False  # a refused login is not tried again until Setup changes
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()),
+                                             urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+        self.fetch = fetch or (lambda url, limit, data=None, headers=None: _http_get(url, limit, "*/*", opener.open, data, headers))
+
+    def sign_in(self) -> None:
+        if self.rejected:
+            raise UsenetError("NZBKing refused the login. Check it in Setup.")
+        page = self.fetch(f"{NZBKING_URL}/signin.html", MAX_SEARCH_BYTES).decode("utf-8", "replace")
+        form = _NZBKING_FORM_RE.search(page)
+        token = _CSRF_RE.search(form.group(0)) if form else None
+        if not token:
+            raise UsenetError("NZBKing did not return a readable sign-in page.")
+        data = urllib.parse.urlencode({"csrfmiddlewaretoken": html.unescape(token.group(1)), "currenturl": "",
+                                       "user": self.username, "current-password": self.password}).encode()
+        reply = self.fetch(f"{NZBKING_URL}/signin/", MAX_SEARCH_BYTES, data,
+                           {"Origin": NZBKING_URL, "Referer": f"{NZBKING_URL}/signin.html"})
+        try:
+            status = json.loads(reply)["status"]
+        except (ValueError, KeyError, TypeError):
+            raise UsenetError("NZBKing did not return a readable sign-in reply.") from None
+        if status == 3:
+            raise UsenetError("NZBKing could not sign in just now.")
+        if status not in (0, 1):
+            self.rejected = True
+            raise UsenetError("NZBKing refused the login. Check it in Setup.")
+
+    def _rows(self, identifier: str, group: str) -> tuple[list[str], bool]:
+        """Result rows naming the identifier, and whether NZBKing saw us as signed in."""
+        page = self.fetch(nzbking_url(identifier, group), MAX_SEARCH_BYTES).decode("utf-8", "replace")
+        if 'id="qSimple"' not in page:
+            raise UsenetError("NZBKing did not return a readable search page.")
+        rows = []
+        for row in _NZBKING_ROW_RE.split(page)[1:]:
+            subject = _NZBKING_SUBJECT_RE.search(row)
+            if subject and identifier in html.unescape(_TAG_RE.sub("", subject.group(1))):
+                rows.append(row)
+        return rows, 'href="/signin.html"' not in page
+
+    def search(self, identifier: str, group: str) -> list[str]:
+        rows, signed_in = self._rows(identifier, group)
+        if rows and not signed_in:
+            self.sign_in()
+            rows, signed_in = self._rows(identifier, group)
+            if not signed_in:
+                raise UsenetError("NZBKing did not keep the sign-in.")
+        ids = [match.group(1) for row in rows if (match := _NZBKING_ID_RE.search(row))]
+        if rows and not ids:
+            raise UsenetError("NZBKing lists the release but offers no NZB.")
+        return list(dict.fromkeys(ids))[:MAX_COLLECTIONS]
+
+    def find(self, identifier: str, group: str) -> list[list[NzbFile]]:
+        return [parse_nzb(self.fetch(f"{NZBKING_URL}/nzb:{cid}/", MAX_NZB_BYTES)) for cid in self.search(identifier, group)]
 
 
 class Binsearch:

@@ -62,7 +62,7 @@ DONE_STATES = ("published", "pending_approval")
 PARKED_NOTE = "Parked, not public yet. Open the forum post and move the thread to a release board when it's ready."
 # States whose next_check_at schedules work the runner does on its own.
 CHECK_STATES = ("waiting_index", "publishing", *DONE_STATES)
-SECRET_SETTINGS = ("forum_key", "usenet_password", "nzbindex_key")
+SECRET_SETTINGS = ("forum_key", "usenet_password", "nzbindex_key", "nzbking_password")
 # 7-Zip's banner: "7-Zip 24.09" (Windows), "7-Zip (a) 24.09" (7za), "7-Zip (z) 22.01" (Debian's 7zz), "7-Zip [64] 16.02" (p7zip).
 SEVEN_ZIP_BANNER = r"7-Zip (?:[(\[][^)\]]*[)\]] )?(\d+\.\d+)"
 EDITION_FIELDS = ("author", "narrator", "series", "seriesNumber", "year", "audiobookCopyright",
@@ -463,8 +463,13 @@ class Uploader:
             return [self._index] if self._index else []
         if self._indexes is None:
             key = self.vault.get("nzbindex_key")
-            self._indexes = ([usenet.NzbIndex(key)] if key else []) + [usenet.Binsearch()]
+            king = self._nzbking()
+            self._indexes = ([king] if king else []) + ([usenet.NzbIndex(key)] if key else []) + [usenet.Binsearch()]
         return self._indexes
+
+    def _nzbking(self) -> usenet.NzbKing | None:
+        username, password = self.store.setting("nzbking_user"), self.vault.get("nzbking_password")
+        return usenet.NzbKing(username, password) if username and password else None
 
     def index(self):
         clients = self.indexes()
@@ -539,8 +544,18 @@ class Uploader:
         result = {"greeting": greeting, "boards": caps.get("boards", []), "account": caps.get("accountId"), "tools": self.check_tools()}
         if self.store.setting("board") in [b["slug"] for b in result["boards"]]:
             result.update(self.preflight())
+        if self.store.setting("nzbking_user"):
+            king = self._nzbking()
+            if not king:
+                raise UploaderError("Enter the NZBKing password, or clear the username.")
+            try:
+                king.sign_in()
+            except usenet.UsenetError as exc:
+                if king.rejected:
+                    raise UploaderError("NZBKing refused the login. Check the username and password.") from None
+                result["warning"] = f"NZBKing sign-in not checked: {exc}"
         if self.store.setting("group") == OLD_WRONG_GROUP:
-            result["groupWarning"] = f"abook.link uses {DEFAULT_GROUP}, not {OLD_WRONG_GROUP}."
+            result["warning"] = f"abook.link uses {DEFAULT_GROUP}, not {OLD_WRONG_GROUP}."
         return result
 
     def preview(self, review: dict, fields: dict, discussion: str | None = None, board: str | None = None) -> dict:
@@ -1168,6 +1183,7 @@ def setup(store: Store, vault: Vault) -> None:
         "usenet_connections": ask("Posting connections (Nyuu adds 1-4 check connections)", "usenet_connections", str(DEFAULT_CONNECTIONS)),
         "group": ask("Newsgroup", "group", DEFAULT_GROUP),
         "poster": input(f"Poster header (leave blank for random per upload) [{store.setting('poster', '') or ''}]: ").strip(),
+        "nzbking_user": ask("NZBKing username (optional)", "nzbking_user"),
         "publish_after": ask("Publish after the upload or after the index lists it (upload/index)", "publish_after", "upload"),
     }
     if values["publish_after"] not in ("upload", "index"):
@@ -1177,12 +1193,13 @@ def setup(store: Store, vault: Vault) -> None:
     values["usenet_ssl"] = "1"
     secrets = {key: getpass.getpass(f"{label} (leave blank to keep): ").strip()
                for key, label in (("forum_key", "Forum API key"), ("usenet_password", "Usenet password"),
-                                  ("nzbindex_key", "NZBIndex API key (optional; Binsearch works without one)"))}
+                                  ("nzbindex_key", "NZBIndex API key (optional; Binsearch works without one)"),
+                                  ("nzbking_password", "NZBKing password (optional)"))}
     app = Uploader(store, vault)
     app.configure(values, secrets)
     result = app.test_setup()
     print(f"Usenet server: {result['greeting']}")
-    if warning := result.get("groupWarning"):
+    if warning := result.get("warning"):
         print(f"Warning: {warning}")
     boards = result["boards"]
     if not boards:

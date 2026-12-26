@@ -21,6 +21,7 @@ import textwrap
 import threading
 import time
 import unittest
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -296,6 +297,63 @@ class NzbIndexTest(unittest.TestCase):
                          "https://www.binsearch.info/search?q=abc123&group=alt.binaries.mp3.abooks")
         self.assertEqual(usenet.nzbking_url("abc123", uploader.DEFAULT_GROUP),
                          "https://www.nzbking.com/search/?q=%22abc123%22&gr=alt.binaries.mp3.abooks")
+
+
+class FakeNzbKing:
+    """NZBKing's pages as fetched on 2026-12-26, cut down to what the client reads."""
+
+    def __init__(self, listed=True, status=0):
+        self.listed, self.status, self.signed_in, self.calls = listed, status, False, []
+
+    def __call__(self, url, limit, data=None, headers=None):
+        path = url.removeprefix(usenet.NZBKING_URL)
+        self.calls.append(path.split("?")[0])
+        if path == "/signin.html":
+            return b'''<form method="post" action="/signin/" class="modal-form">
+                <input type="hidden" name="csrfmiddlewaretoken" value="csrf1"></form>'''
+        if path == "/signin/":
+            self.form = dict(urllib.parse.parse_qsl(data.decode()))
+            self.signed_in = self.status in (0, 1)
+            return json.dumps({"status": self.status}).encode()
+        if path.startswith("/nzb:"):
+            return nzb_xml(manifest())
+        row = """<div class='search-result'><div class='search-select'>%s</div>
+            <div class='search-subject'>%s - &quot;rel.7z.001&quot; yEnc <br> parts: 6/6</div></div>"""
+        box = lambda i: f'<input type="checkbox" name="nzb" value="{i * 24}">' if self.signed_in else ""
+        rows = row % (box("a"), "token123") + row % (box("b"), "different") if self.listed else ""
+        account = "" if self.signed_in else '<a href="/signin.html" id="signin">Sign in</a>'
+        return f'{account}<input id="qSimple" />{rows}'.encode()
+
+
+class NzbKingTest(unittest.TestCase):
+    def test_signs_in_once_and_fetches_only_the_matching_nzb(self):
+        site = FakeNzbKing()
+        king = usenet.NzbKing("me", "secret", fetch=site)
+        found = king.find("token123", "alt.binaries.test")
+        self.assertTrue(usenet.check_coverage(manifest(), found).ready)
+        self.assertEqual(site.calls, ["/search/", "/signin.html", "/signin/", "/search/", f"/nzb:{'a' * 24}/"])
+        self.assertEqual((site.form["user"], site.form["current-password"], site.form["csrfmiddlewaretoken"]), ("me", "secret", "csrf1"))
+        site.calls.clear()
+        king.find("token123", "alt.binaries.test")
+        self.assertEqual(site.calls, ["/search/", f"/nzb:{'a' * 24}/"])
+
+    def test_unlisted_release_needs_no_sign_in(self):
+        site = FakeNzbKing(listed=False)
+        self.assertEqual(usenet.NzbKing("me", "secret", fetch=site).find("token123", "alt.binaries.test"), [])
+        self.assertEqual(site.calls, ["/search/"])
+
+    def test_refused_login_is_not_retried(self):
+        site = FakeNzbKing(status=2)
+        king = usenet.NzbKing("me", "wrong", fetch=site)
+        for _ in range(2):
+            with self.assertRaisesRegex(usenet.UsenetError, "refused the login"):
+                king.find("token123", "alt.binaries.test")
+        self.assertEqual(site.calls.count("/signin/"), 1)
+
+    def test_unreadable_page_raises_usenet_error(self):
+        king = usenet.NzbKing("me", "secret", fetch=lambda url, limit, data=None, headers=None: b"Just a moment...")
+        with self.assertRaises(usenet.UsenetError):
+            king.search("token123", "alt.binaries.test")
 
 
 class BinsearchTest(unittest.TestCase):
@@ -577,6 +635,12 @@ class WorkflowTest(WorkflowBase):
         self.vault.set("nzbindex_key", "nzbi-key")
         bare._indexes = None
         self.assertEqual([type(i) for i in bare.indexes()], [usenet.NzbIndex, usenet.Binsearch])
+        bare.configure({"nzbking_user": "me"}, {"nzbking_password": "secret"})
+        self.assertEqual([type(i) for i in bare.indexes()], [usenet.NzbKing, usenet.NzbIndex, usenet.Binsearch])
+        self.assertEqual(self.vault.get("nzbking_password"), "secret")
+        self.assertIsNone(self.store.setting("nzbking_password"))
+        bare.configure({"nzbking_user": ""}, {})
+        self.assertEqual([type(i) for i in bare.indexes()], [usenet.NzbIndex, usenet.Binsearch])
 
         job = self.app.start(self.prepared(choose=0)["id"])
         original = Path(self.store.get(job["id"])["data"]["originalNzb"]).read_bytes()
@@ -594,7 +658,17 @@ class WorkflowTest(WorkflowBase):
         self.store.set_setting("group", uploader.OLD_WRONG_GROUP)
         with mock.patch.object(uploader.usenet, "check_nntp", return_value="200 news.invalid ready"):
             result = self.app.test_setup()
-        self.assertIn(uploader.DEFAULT_GROUP, result.get("groupWarning", ""))
+        self.assertIn(uploader.DEFAULT_GROUP, result.get("warning", ""))
+
+    def test_setup_stops_on_a_refused_nzbking_login_but_not_on_an_outage(self):
+        self.store.set_setting("nzbking_user", "me")
+        site = FakeNzbKing(status=2)
+        with mock.patch.object(uploader.usenet, "check_nntp", return_value="200 news.invalid ready"), \
+                mock.patch.object(self.app, "_nzbking", side_effect=lambda: usenet.NzbKing("me", "secret", fetch=site)):
+            with self.assertRaisesRegex(uploader.UploaderError, "refused the login"):
+                self.app.test_setup()
+            site.status = 3
+            self.assertIn("NZBKing sign-in not checked", self.app.test_setup()["warning"])
 
     def test_reopening_the_store_moves_off_the_old_wrong_group(self):
         self.store.set_setting("group", uploader.OLD_WRONG_GROUP)

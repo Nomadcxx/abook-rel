@@ -85,9 +85,10 @@ SETUP_COLUMNS = [
       [("usenet_host", "Server", False), ("usenet_port", "TLS port", False), ("usenet_user", "Username", False),
        ("usenet_password", "Password", True), ("usenet_connections", "Connections", False),
        ("group", "Newsgroup", False), ("poster", "Poster (optional)", False)]),
-     ("Index", "Binsearch is checked automatically without a key. Add an NZBIndex API key to check NZBIndex first, or "
-               "confirm any upload by hand with an NZB from NZBKing and Verify NZB.",
-      [("nzbindex_key", "NZBIndex API key", True), ("publish_after", "Publish", False)])],
+     ("Index", "The app checks NZBKing first, then NZBIndex, then Binsearch. NZBKing needs a free account and NZBIndex an "
+               "API key; leave either blank to skip it. Binsearch needs neither.",
+      [("nzbking_user", "NZBKing username", False), ("nzbking_password", "NZBKing password", True),
+       ("nzbindex_key", "NZBIndex API key", True), ("publish_after", "Publish", False)])],
 ]
 PUBLISH_CHOICES = (("upload", "As soon as the upload is confirmed"), ("index", "After an index lists the release"))
 SETUP_DEFAULTS = {"forum_url": uploader.FORUM_URL, "usenet_port": "563", "usenet_connections": str(uploader.DEFAULT_CONNECTIONS), "group": uploader.DEFAULT_GROUP}
@@ -501,7 +502,7 @@ class App(ttk.Frame):
                 break
         tools = ", ".join(f"{k} {v or 'missing'}" for k, v in result["tools"].items())
         lines = [f"Usenet: {result['greeting']}", f"Tools: {tools}"]
-        if warning := result.get("groupWarning"):
+        if warning := result.get("warning"):
             lines.append(f"Warning: {warning}")
         self.setup_result.configure(text="\n".join(lines))
         if not result["boards"]:

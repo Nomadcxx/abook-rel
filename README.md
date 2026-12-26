@@ -72,7 +72,7 @@ The app opens on Setup the first time.
 - **Forum.** The address is filled in. Paste your API key and press **Test and save**. Pick your default board, then press **Test and save** again.
 - **Usenet server.** Your provider's server, TLS port (563 for most providers), username, password and posting connections (defaults to 12; Nyuu adds 1–4 check connections, so leave 4 below your provider's limit). Leave the newsgroup as `alt.binaries.mp3.abooks`. Versions before 0.2.0 used `alt.binaries.audiobooks`, and updating switches that over for you. Leave Poster blank for a random `From` header on each upload.
 - **Tools.** Leave these blank to use the copies that come with the download, or the tools on your PATH if you run from source. Otherwise give the full path to each one.
-- **Index.** Binsearch is checked automatically without a key. An NZBIndex API key is optional; with one, the app checks NZBIndex first and falls back to Binsearch. NZBKing is for checking by hand, because it needs a sign-in to make NZBs and blocks scripts.
+- **Index.** The app checks NZBKing first, then NZBIndex, then Binsearch. NZBKing needs the username and password of a free NZBKing account, and NZBIndex needs an API key. Leave either blank to skip it. Binsearch needs neither.
 - **Publish.** "As soon as the upload is confirmed" posts the thread once the upload is done. "After an index lists the release" waits until an index shows it, which can take hours.
 
 Your keys and passwords go into the keyring. The app never writes them to a file or shows them again.
@@ -103,7 +103,7 @@ The upload runs as usual, and the job then says "Parked, not public yet". Press 
 
 ### After it's posted
 
-The post tells readers "Freshly uploaded: indexers can take up to 2 hours to list new posts." The app checks Binsearch (and NZBIndex, if you added a key) in the background for up to 14 days. Once an index lists the release, the app deletes its packed copy. Your own audio files stay where they are.
+The post tells readers "Freshly uploaded: indexers can take up to 2 hours to list new posts." The app checks Binsearch, plus NZBKing and NZBIndex if you set them up, in the background for up to 14 days. Once an index lists the release, the app deletes its packed copy. Your own audio files stay where they are.
 
 ![Published, waiting for an index](docs/img/jobs-published.png)
 
