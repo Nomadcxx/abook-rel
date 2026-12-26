@@ -72,7 +72,7 @@ The app opens on Setup the first time.
 - **Forum.** The address is filled in. Paste your API key and press **Test and save**. Pick your default board, then press **Test and save** again.
 - **Usenet server.** Your provider's server, TLS port (563 for most providers), username, password and posting connections (defaults to 12; Nyuu adds 1–4 check connections, so leave 4 below your provider's limit). Leave the newsgroup as `alt.binaries.mp3.abooks`. Versions before 0.2.0 used `alt.binaries.audiobooks`, and updating switches that over for you. Leave Poster blank for a random `From` header on each upload.
 - **Tools.** Leave these blank to use the copies that come with the download, or the tools on your PATH if you run from source. Otherwise give the full path to each one.
-- **Index.** Binsearch is checked automatically without a key. An NZBIndex API key is optional; with one, the app checks NZBIndex first and falls back to Binsearch.
+- **Index.** Binsearch is checked automatically without a key. An NZBIndex API key is optional; with one, the app checks NZBIndex first and falls back to Binsearch. NZBKing is for checking by hand, because it needs a sign-in to make NZBs and blocks scripts.
 - **Publish.** "As soon as the upload is confirmed" posts the thread once the upload is done. "After an index lists the release" waits until an index shows it, which can take hours.
 
 Your keys and passwords go into the keyring. The app never writes them to a file or shows them again.
@@ -107,10 +107,11 @@ The post tells readers "Freshly uploaded: indexers can take up to 2 hours to lis
 
 ![Published, waiting for an index](docs/img/jobs-published.png)
 
-To check Binsearch by hand at any time, press **Open on Binsearch** on the job, or search with `group=alt.binaries.mp3.abooks`:
-`https://www.binsearch.info/search?q=SEARCHSTRING&group=alt.binaries.mp3.abooks`. Tick the release, create the NZB, then press **Verify NZB…** in the app and answer **Yes**.
+To check by hand at any time, press **Open on NZBKing** on the job. Sign in to NZBKing (the account is free), download the NZB, then press **Verify NZB…** in the app and answer **Yes**.
 
-If no index lists the release within 6 hours, the job turns red. Check Binsearch as above. If it isn't there, upload the book again as a reply to your thread. The app can't edit a post once it's up.
+**Open on Binsearch** does the same search there, with no account: tick the release and create the NZB.
+
+If no index lists the release within 6 hours, the job turns red. Check NZBKing and Binsearch as above. If neither has it, upload the book again as a reply to your thread. The app can't edit a post once it's up.
 
 ![A job that needs you](docs/img/jobs-attention.png)
 

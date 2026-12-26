@@ -33,6 +33,7 @@ MAX_SEARCH_BYTES = 2 * 1024 * 1024
 HTTP_TIMEOUT = 30
 NZBINDEX_API = "https://api.nzbindex.com/api"
 BINSEARCH_URL = "https://www.binsearch.info"
+NZBKING_URL = "https://www.nzbking.com"
 _BINSEARCH_TOKEN_RE = re.compile(r"^[A-Za-z0-9_=-]{8,128}$")
 _ROW_RE = re.compile(r"<tr\b[^>]*>(.*?)</tr>", re.IGNORECASE | re.DOTALL)
 _CHECKBOX_RE = re.compile(r'<input\b[^>]*type=["\']checkbox["\'][^>]*name=["\']([^"\']+)["\']|'
@@ -243,6 +244,12 @@ class NzbIndex:
 def binsearch_url(identifier: str, group: str, base: str = BINSEARCH_URL) -> str:
     """Direct Binsearch search link filtered to the release group."""
     return f"{base.rstrip('/')}/search?" + urllib.parse.urlencode({"q": identifier, "group": group})
+
+
+def nzbking_url(identifier: str, group: str) -> str:
+    """NZBKing search link for the uploader's browser. NZBKing needs a sign-in for NZBs and blocks scripts, so the app
+    never queries it."""
+    return f"{NZBKING_URL}/search/?" + urllib.parse.urlencode({"q": f'"{identifier}"', "gr": group})
 
 
 class Binsearch:

@@ -294,6 +294,8 @@ class NzbIndexTest(unittest.TestCase):
         self.assertEqual(uploader.DEFAULT_GROUP, "alt.binaries.mp3.abooks")
         self.assertEqual(usenet.binsearch_url("abc123", uploader.DEFAULT_GROUP),
                          "https://www.binsearch.info/search?q=abc123&group=alt.binaries.mp3.abooks")
+        self.assertEqual(usenet.nzbking_url("abc123", uploader.DEFAULT_GROUP),
+                         "https://www.nzbking.com/search/?q=%22abc123%22&gr=alt.binaries.mp3.abooks")
 
 
 class BinsearchTest(unittest.TestCase):
@@ -518,6 +520,8 @@ class WorkflowTest(WorkflowBase):
         self.assertRegex(self.nyuu_runs()[0]["from"], r"^[a-z0-9]{10} <[a-z0-9]{10}@usenet\.invalid>$")
         self.assertEqual(self.app.binsearch_url(job["id"]),
                          f"https://www.binsearch.info/search?q={self.vault.get('job:' + job['id'] + ':search')}&group=alt.binaries.test")
+        self.assertEqual(self.app.nzbking_url(job["id"]),
+                         f"https://www.nzbking.com/search/?q=%22{self.vault.get('job:' + job['id'] + ':search')}%22&gr=alt.binaries.test")
         self.index_original(job)
         job = self.app.resume(job["id"], recheck=True)
         self.assertEqual(job["state"], "published", job["reason"])

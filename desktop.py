@@ -86,7 +86,7 @@ SETUP_COLUMNS = [
        ("usenet_password", "Password", True), ("usenet_connections", "Connections", False),
        ("group", "Newsgroup", False), ("poster", "Poster (optional)", False)]),
      ("Index", "Binsearch is checked automatically without a key. Add an NZBIndex API key to check NZBIndex first, or "
-               "confirm any upload by hand with Verify NZB.",
+               "confirm any upload by hand with an NZB from NZBKing and Verify NZB.",
       [("nzbindex_key", "NZBIndex API key", True), ("publish_after", "Publish", False)])],
 ]
 PUBLISH_CHOICES = (("upload", "As soon as the upload is confirmed"), ("index", "After an index lists the release"))
@@ -1149,7 +1149,7 @@ class App(ttk.Frame):
             if uploader.index_overdue(job):
                 text = f"{headline}. {uploader.INDEX_ALERT}"
             elif not job["next_check_at"]:
-                text = (f"{headline}, but no index has listed it and the checks have stopped. Search Binsearch for it and use "
+                text = (f"{headline}, but no index has listed it and the checks have stopped. Search NZBKing for it and use "
                         "Verify NZB, or upload the book again as a reply to the thread.")
             else:
                 text = f"{headline}. Waiting for an index to list it; next check {time.strftime('%H:%M', time.localtime(job['next_check_at']))}."
@@ -1204,7 +1204,8 @@ class App(ttk.Frame):
             add("Remove from queue", self.remove_job)
         if state in ("waiting_index", "paused", "upload_uncertain") or uploader.index_pending(job):
             add("Check again", lambda: self.run_job(lambda j: self.app.resume(j, recheck=True)))
-            add("Open on Binsearch", self.open_binsearch, worker=False)
+            add("Open on NZBKing", lambda: self.open_index(self.app.nzbking_url), worker=False)
+            add("Open on Binsearch", lambda: self.open_index(self.app.binsearch_url), worker=False)
             add("Verify NZB…", self.verify_nzb)
         if state == "upload_uncertain":
             add("Upload again…", self.upload_again)
@@ -1214,14 +1215,15 @@ class App(ttk.Frame):
             add("Change board…", self.change_board, primary=True)
         if receipt := job["data"].get("receipt"):
             add("Open forum post", lambda: webbrowser.open(receipt["url"]), side="right", primary=True, worker=False)
-        if state in DONE_STATES or state == "error":
+        # The index buttons fill the row at the minimum width; New release is also a tab.
+        if state == "error" or state in DONE_STATES and not uploader.index_pending(job):
             add("New release", lambda: self.show("New release"), side="right", worker=False)
 
-    def open_binsearch(self):
+    def open_index(self, search_url):
         if not self.job_id:
             return
         try:
-            webbrowser.open(self.app.binsearch_url(self.job_id))
+            webbrowser.open(search_url(self.job_id))
         except uploader.UploaderError as exc:
             self.fail(exc)
 
@@ -1267,7 +1269,7 @@ class App(ttk.Frame):
         if not path:
             return
         from_index = messagebox.askyesno("Where did this NZB come from?",
-                                         "Did you download this NZB from a search on an independent index, such as Binsearch?\n\n"
+                                         "Did you download this NZB from a search on an independent index, such as NZBKing or Binsearch?\n\n"
                                          "Answer No for an NZB from your own upload. It can confirm the files exist, but not that readers can find them.")
         self.run_job(lambda j: self.app.check_nzb(j, Path(path), from_index), job_id)
 

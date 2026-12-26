@@ -54,7 +54,7 @@ KEY_HELP = "Create one on the forum under your avatar > Settings > Security > AP
 INDEX_GIVE_UP_DAYS = 14
 INDEX_ALERT_HOURS = 6
 FRESH_NOTE = "Freshly uploaded: indexers can take up to 2 hours to list new posts."
-INDEX_ALERT = (f"No index has listed this release {INDEX_ALERT_HOURS} hours after the upload. Search an index such as Binsearch "
+INDEX_ALERT = (f"No index has listed this release {INDEX_ALERT_HOURS} hours after the upload. Search an index such as NZBKing "
                "for it and import its NZB; if it isn't listed, upload the book again as a reply to the thread.")
 STATES = ("draft", "prepared", "uploading", "upload_uncertain", "waiting_index", "ready", "publishing",
           "published", "pending_approval", "paused", "error")
@@ -559,6 +559,11 @@ class Uploader:
         job = self.store.get(job_id)
         return usenet.binsearch_url(self._secret(job, "search"), job["data"]["group"])
 
+    def nzbking_url(self, job_id: str) -> str:
+        """NZBKing search URL for an existing job's upload token and group."""
+        job = self.store.get(job_id)
+        return usenet.nzbking_url(self._secret(job, "search"), job["data"]["group"])
+
     # duplicate checking
 
     def find_duplicates(self, title: str, author: str = "", series: str = "", *,
@@ -959,7 +964,7 @@ class Uploader:
         data = job["data"]
         if not self.indexes():
             data["indexStatus"] = "unavailable"
-            return self._not_indexed(job, "No index configured: search Binsearch and run check-nzb", now() + 86400)
+            return self._not_indexed(job, "No index configured: search NZBKing or Binsearch and run check-nzb", now() + 86400)
         winner, coverage, errors = self._query_indexes(job)
         if winner:
             return self._indexed(job, winner, f"found complete on {winner}")
