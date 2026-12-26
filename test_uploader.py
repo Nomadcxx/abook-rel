@@ -654,6 +654,32 @@ class WorkflowTest(WorkflowBase):
         self.assertEqual((job["state"], job["data"]["index"]), ("published", "Binsearch"))
         self.assertEqual((primary.calls, secondary.calls), (1, 1))
 
+    def test_background_checks_ask_nzbking_at_most_every_half_hour(self):
+        king, other = FakeIndex("NZBKing"), FakeIndex("Binsearch")
+        king.min_interval = usenet.NzbKing.min_interval
+        self.app._index, self.app._indexes = None, [king, other]
+        job = self.app.start(self.prepared(choose=0)["id"])
+        self.assertEqual((job["state"], king.calls, other.calls), ("waiting_index", 0, 0))
+
+        def background(**shift):
+            job = self.store.get(shift.pop("id"))
+            for name, seconds in shift.items():
+                if name == "uploaded":
+                    job["data"]["uploadedAt"] -= seconds
+                else:
+                    job["data"]["indexChecked"]["NZBKing"] -= seconds
+            self.store.save(job, job["state"], "", 0)
+            self.app.resume(job["id"])
+            return king.calls, other.calls
+
+        self.assertEqual(background(id=job["id"]), (0, 1))
+        self.assertEqual(background(id=job["id"], uploaded=1800), (1, 2))
+        self.assertEqual(background(id=job["id"]), (1, 3))
+        self.assertEqual(background(id=job["id"], checked=1800), (2, 4))
+        self.app.resume(job["id"], recheck=True)  # Check again asks NZBKing straight away
+        self.assertEqual((king.calls, other.calls), (3, 5))
+        self.assertEqual(background(id=job["id"]), (3, 6))
+
     def test_setup_warns_on_old_wrong_group(self):
         self.store.set_setting("group", uploader.OLD_WRONG_GROUP)
         with mock.patch.object(uploader.usenet, "check_nntp", return_value="200 news.invalid ready"):

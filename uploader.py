@@ -776,6 +776,8 @@ class Uploader:
     def resume(self, job_id: str, *, wait: bool = False, recheck: bool = False) -> dict:
         with runner_lock(self.store.root):
             job = self.store.get(job_id)
+            if recheck and (job["state"] in ("waiting_index", "paused", "upload_uncertain") or index_pending(job)):
+                job["data"]["recheck"] = True  # ask every index now, whatever its interval
             if recheck and job["state"] in ("waiting_index", "paused"):
                 job = self.store.save(job, "waiting_index", "manual recheck", now())
             elif recheck and index_pending(job):
@@ -955,13 +957,19 @@ class Uploader:
             return self._advance(job)
 
     def _query_indexes(self, job: dict) -> tuple[str | None, usenet.Coverage | None, list[Exception]]:
-        """Check configured indexers in order; stop on the first complete match."""
+        """Check configured indexers in order; stop on the first complete match. A background check leaves out an index
+        that was asked less than its min_interval ago."""
         data = job["data"]
+        recheck, checked = data.pop("recheck", False), data.setdefault("indexChecked", {})
         identifier = self._secret(job, "search")
         group = data["group"]
         best: usenet.Coverage | None = None
         errors: list[Exception] = []
         for idx in self.indexes():
+            last = checked.get(idx.name, data.get("uploadedAt", 0))
+            if not recheck and now() - last < getattr(idx, "min_interval", 0):
+                continue
+            checked[idx.name] = now()
             try:
                 found = idx.find(identifier, group)
             except (usenet.RateLimited, usenet.UsenetError) as exc:

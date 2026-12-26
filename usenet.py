@@ -263,6 +263,7 @@ class NzbKing:
     """NZBKing client. Searching is public, but NZBs need a free account, so it signs in only once a release is listed."""
 
     name = "NZBKing"
+    min_interval = 1800  # seconds between background checks of one release, counted from its upload
 
     def __init__(self, username: str, password: str, fetch=None):
         self.username, self.password = username, password

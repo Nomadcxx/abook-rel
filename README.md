@@ -103,7 +103,7 @@ The upload runs as usual, and the job then says "Parked, not public yet". Press 
 
 ### After it's posted
 
-The post tells readers "Freshly uploaded: indexers can take up to 2 hours to list new posts." The app checks Binsearch, plus NZBKing and NZBIndex if you set them up, in the background for up to 14 days. Once an index lists the release, the app deletes its packed copy. Your own audio files stay where they are.
+The post tells readers "Freshly uploaded: indexers can take up to 2 hours to list new posts." The app checks Binsearch, plus NZBKing and NZBIndex if you set them up, in the background for up to 14 days. It asks NZBKing at most once every 30 minutes per release, to go easy on their server. **Check again** asks straight away. Once an index lists the release, the app deletes its packed copy. Your own audio files stay where they are.
 
 ![Published, waiting for an index](docs/img/jobs-published.png)
 
